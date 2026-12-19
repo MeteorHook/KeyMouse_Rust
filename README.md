@@ -91,10 +91,10 @@ cargo build --release --offline
 
 ### 📦 制作安装包
 
-需要 Inno Setup 6（本机位于 `C:\DevTools\InnoSetup`）：
+需要 Inno Setup 6：
 
 ```powershell
-& "C:\DevTools\InnoSetup\ISCC.exe" installer\KeyMouse.iss
+& "<InnoSetup 安装目录>\ISCC.exe" installer\KeyMouse.iss
 ```
 
 输出：
