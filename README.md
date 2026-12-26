@@ -1,4 +1,4 @@
-# 🖱️ KeyMouse Rust v1.0
+# 🖱️ KeyMouse Rust v1.0.1
 
 > **专业键盘控制鼠标解决方案 — Rust 轻量化重构版**
 >
@@ -9,7 +9,7 @@
 [![Rust](https://img.shields.io/badge/Rust-1.80%2B-orange.svg)](https://www.rust-lang.org/)
 [![Windows](https://img.shields.io/badge/platform-Windows%2010%2F11-blue.svg)](https://www.microsoft.com/windows)
 [![License](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/version-v1.0.0-blue.svg)](../../releases)
+[![Version](https://img.shields.io/badge/version-v1.0.1-blue.svg)](../../releases)
 
 **KeyMouse Rust** 是 [KeyMouse / MouseReplaced](https://github.com/ZeroPointSix/MouseReplaced) 的 Rust 重构版本。通过全局键盘钩子将键盘输入转换为鼠标移动、点击、滚动、区域定位和宏命令，适用于高强度使用键盘、希望减少鼠标操作打断的场景。
 
@@ -73,7 +73,7 @@
 
 ### 📦 下载安装（推荐）
 
-1. 从 [GitHub Releases](../../releases) 下载最新的 `KeyMouse-v1.0.0-Setup.exe`
+1. 从 [GitHub Releases](../../releases) 下载最新的 `KeyMouse-v1.0.1-Setup.exe`
 2. 双击安装，默认安装到当前用户 Program Files 目录（无需管理员安装权限）
 3. 从开始菜单或桌面快捷方式启动 `KeyMouse`
 4. 程序启动时会按配置自动请求管理员权限
@@ -100,7 +100,7 @@ cargo build --release --offline
 输出：
 
 ```text
-dist\KeyMouse-v1.0.0-Setup.exe
+dist\KeyMouse-v1.0.1-Setup.exe
 ```
 
 ## 🎮 使用指南
@@ -307,7 +307,7 @@ acceleration = 500.0
 
 ### 下拉菜单/按键捕获不生效
 
-- 确认使用最新 v1.0.0
+- 确认使用最新 v1.0.1
 - 配置窗口打开时会自动关闭控制模式，避免键盘输入被钩子拦截
 
 ### 安全须知
@@ -321,7 +321,7 @@ acceleration = 500.0
 ### 发布包内容
 
 ```text
-KeyMouse-v1.0.0-Setup.exe   # Windows 安装包
+KeyMouse-v1.0.1-Setup.exe   # Windows 安装包
 ```
 
 ### 命令行参数
@@ -334,6 +334,21 @@ KeyMouse-v1.0.0-Setup.exe   # Windows 安装包
 | `--disable-autostart` | 关闭开机自启 |
 | `--autostart-status` | 查看自启状态 |
 | `--worker` | supervisor 内部使用，不建议手动运行 |
+
+## 📝 更新记录
+
+### v1.0.1
+
+- **修复**：切换分页后输入框白底丢失（Tab 控件被点击提升到 Z 序顶端后重绘盖住页面控件）
+- **修复**：切换分页后出现上一页文字残影（分组框不擦除内部背景）
+- **修复**：输入框文字上方灰色阴影带（EDIT 背景画刷问题）
+- **改进**：键位绑定显示为大写（`I` / `K` / `APOSTROPHE` / `<ALT>+A` 等），配置解析大小写不敏感
+- **改进**：帮助说明三个标题（命令模式 / 区域选择模式 / 内部切换）加粗
+- **改进**：底部操作按钮右移
+
+### v1.0.0
+
+- 首个正式版本：键盘控制鼠标、命令宏模式、区域选择、托盘 GUI、安装包
 
 ## 📄 许可证
 
