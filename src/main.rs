@@ -192,6 +192,10 @@ extern "system" fn hook_proc(code: i32, w_param: WPARAM, l_param: LPARAM) -> LRE
                             logger::info("command mode cancelled");
                         } else if let Some(action) = cfg().macros.get(&kb.vk_code).cloned() {
                             let MacroAction::SendKeys { mods, vk } = action;
+                            // 命令模式专用 toast：显示所执行命令的备注
+                            if let Some(note) = cfg().macro_notes.get(&kb.vk_code).cloned() {
+                                ui::show_command_note(&note);
+                            }
                             send_keys(mods, vk);
                             state.exit_command_mode();
                             state.clear_pressed();
@@ -439,6 +443,8 @@ fn main() {
     }
 
     logger::info("worker starting");
+    // worker 进程内打开的设置界面：关闭/重启语义与独立 --config 进程不同
+    config_gui::WORKER_PROCESS.store(true, std::sync::atomic::Ordering::SeqCst);
     keymouse_rust::outln!("[KeyMouse Rust] worker + tray + region select + config GUI + macros + smooth scroll");
     keymouse_rust::outln!("[KeyMouse Rust] config: {}", cfg().path.display());
     keymouse_rust::outln!("[KeyMouse Rust] bindings loaded: {}", cfg().binds.len());

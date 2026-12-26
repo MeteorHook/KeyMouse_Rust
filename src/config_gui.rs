@@ -34,11 +34,13 @@ const WS_BORDER: u32 = 0x00800000;
 const ES_AUTOHSCROLL: u32 = 0x0080;
 const ES_MULTILINE: u32 = 0x0004;
 const BS_GROUPBOX: u32 = 0x0007;
+const SS_RIGHT: u32 = 0x0002;
 
 const SW_HIDE: i32 = 0;
 const SW_SHOW: i32 = 5;
 const BN_CLICKED: u32 = 0;
 const EM_SETSEL: u32 = 0x00B1;
+const EM_SETREADONLY: u32 = 0x00FF;
 const EM_SETMARGINS: u32 = 0x00D3;
 const EM_SETRECT: u32 = 0x00B3;
 
@@ -48,8 +50,15 @@ const TCN_SELCHANGE: i32 = -551;
 
 const MB_OK: u32 = 0x00000000;
 const MB_ICONERROR: u32 = 0x00000010;
+const MB_ICONQUESTION: u32 = 0x00000020;
+const MB_YESNOCANCEL: u32 = 0x00000003;
+const MB_YESNO: u32 = 0x00000004;
+const IDYES: isize = 6;
+const IDNO: isize = 7;
+const EN_CHANGE: u32 = 0x0300;
 
 const WM_CREATE: u32 = 0x0001;
+const WM_SETFOCUS: u32 = 0x0007;
 const WM_KILLFOCUS: u32 = 0x0008;
 const WM_GETTEXT: u32 = 0x000D;
 const WM_GETTEXTLENGTH: u32 = 0x000E;
@@ -61,10 +70,20 @@ const WM_KEYDOWN: u32 = 0x0100;
 const WM_CHAR: u32 = 0x0102;
 const WM_SYSKEYDOWN: u32 = 0x0104;
 const WM_SYSCHAR: u32 = 0x0106;
+const WM_IME_STARTCOMPOSITION: u32 = 0x010D;
+const WM_IME_ENDCOMPOSITION: u32 = 0x010E;
+const WM_IME_COMPOSITION: u32 = 0x010F;
+const WM_IME_CHAR: u32 = 0x0E0F;
+/// VK_PROCESSKEY：输入法接管按键时 WM_KEYDOWN 报告的伪键码
+const VK_PROCESSKEY: u32 = 0xE5;
 const WM_MOUSEMOVE: u32 = 0x0200;
+const WM_TIMER: u32 = 0x0113;
 const WM_LBUTTONDOWN: u32 = 0x0201;
 const WM_NCDESTROY: u32 = 0x0082;
 const WM_USER: u32 = 0x0400;
+/// 捕获输入框焦点丢失的去抖取消定时器：到时焦点仍未回到输入框才真正取消
+const KM_CAPTURE_TIMER_ID: usize = 1;
+const KM_CAPTURE_CANCEL_DELAY_MS: u32 = 500;
 
 const KM_SLIDER_SET_RANGE: u32 = WM_USER + 0x0101;
 const KM_SLIDER_SETPOS: u32 = WM_USER + 0x0102;
@@ -101,8 +120,7 @@ const ID_RESTORE_DEFAULT: i32 = 3003;
 const ID_CLOSE: i32 = 3004;
 const ID_STATUS: i32 = 7001;
 
-const ID_MACRO_ADD: i32 = 5600;
-const MACRO_ROWS: i32 = 10;
+const MACRO_ROWS: i32 = 12;
 const ID_MACRO_SRC_BASE: i32 = 5000;
 const ID_MACRO_TGT_BASE: i32 = 5100;
 const ID_MACRO_NOTE_BASE: i32 = 5200;
@@ -128,6 +146,7 @@ const ID_VAL_DELAY: i32 = 6107;
 const ID_LOG_LEVEL: i32 = 6201;
 const ID_LOG_MAX_SIZE: i32 = 6202;
 const ID_LOG_BACKUP: i32 = 6203;
+const ID_LOG_MAX_SIZE_SET: i32 = 6206;
 const ID_LOG_FILE: i32 = 6204;
 const ID_ERR_LOG_FILE: i32 = 6205;
 const ID_PICK_MAIN_LOG: i32 = 6210;
@@ -155,12 +174,21 @@ const BINDINGS: &[(Action, &str)] = &[
 
 static GUI_OPEN: AtomicBool = AtomicBool::new(false);
 static GUI_HWND: AtomicIsize = AtomicIsize::new(0);
+/// 设置内容是否被修改且尚未保存（关闭时提示）
+static GUI_DIRTY: AtomicBool = AtomicBool::new(false);
+/// 程序化写入控件文本时置位：抑制 EN_CHANGE 误标脏（如加载配置、捕获占位符）
+static GUI_LOADING: AtomicBool = AtomicBool::new(false);
+/// 当前进程是否为 worker（托盘/钩子进程）：设置界面在 worker 内打开时，
+/// 重启应用 = 以非 0 退出码结束 worker，supervisor 自动重启并加载新配置
+pub static WORKER_PROCESS: AtomicBool = AtomicBool::new(false);
 static GUI_PATH: Mutex<Option<PathBuf>> = Mutex::new(None);
 static PAGE_CONTROLS: Mutex<Vec<(isize, usize)>> = Mutex::new(Vec::new());
 static CHECK_STATES: std::sync::LazyLock<Mutex<HashMap<i32, bool>>> =
     std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
 static CAPTURE_TARGET: AtomicIsize = AtomicIsize::new(0);
 static SWALLOW_CHAR: AtomicIsize = AtomicIsize::new(0);
+/// 捕获期间被禁用的输入法上下文，结束后恢复
+static CAPTURE_IMC: AtomicIsize = AtomicIsize::new(0);
 static CAPTURE_ORIGINAL: std::sync::LazyLock<Mutex<String>> =
     std::sync::LazyLock::new(|| Mutex::new(String::new()));
 static LOG_LEVEL_INDEX: AtomicUsize = AtomicUsize::new(1);
@@ -423,6 +451,7 @@ extern "system" {
     fn SetFocus(hwnd: isize) -> isize;
     fn GetDlgItem(hwnd: isize, id: i32) -> isize;
     fn GetDlgCtrlID(hwnd: isize) -> i32;
+    fn GetFocus() -> isize;
     fn GetKeyState(vk: i32) -> i16;
     fn SetWindowTextW(hwnd: isize, text: *const u16) -> i32;
     fn GetWindowTextW(hwnd: isize, text: *mut u16, max_count: i32) -> i32;
@@ -434,6 +463,23 @@ extern "system" {
     fn UpdateWindow(hwnd: isize) -> i32;
     fn GetParent(hwnd: isize) -> isize;
     fn PostMessageW(hwnd: isize, msg: u32, w_param: usize, l_param: isize) -> i32;
+    fn SetTimer(hwnd: isize, id: usize, ms: u32, proc_: isize) -> usize;
+    fn KillTimer(hwnd: isize, id: usize) -> i32;
+    fn PostQuitMessage(code: i32);
+    fn CreateToolhelp32Snapshot(flags: u32, pid: u32) -> isize;
+    fn Process32FirstW(snapshot: isize, entry: *mut ProcessEntry32W) -> i32;
+    fn Process32NextW(snapshot: isize, entry: *mut ProcessEntry32W) -> i32;
+    fn CloseHandle(handle: isize) -> i32;
+    fn OpenProcess(access: u32, inherit: i32, pid: u32) -> isize;
+    fn TerminateProcess(handle: isize, exit_code: u32) -> i32;
+    fn ShellExecuteW(
+        hwnd: isize,
+        operation: *const u16,
+        file: *const u16,
+        parameters: *const u16,
+        directory: *const u16,
+        show: i32,
+    ) -> isize;
     fn GetDC(hwnd: isize) -> isize;
     fn ReleaseDC(hwnd: isize, hdc: isize) -> i32;
     fn SetWindowPos(hwnd: isize, after: isize, x: i32, y: i32, cx: i32, cy: i32, flags: u32) -> i32;
@@ -545,6 +591,12 @@ extern "system" {
     fn GlobalFree(handle: isize) -> isize;
 }
 
+#[link(name = "imm32")]
+extern "system" {
+    /// 返回该窗口原先的输入法上下文；传 0 表示禁用输入法
+    fn ImmAssociateContext(hwnd: isize, himc: isize) -> isize;
+}
+
 fn wide(value: &str) -> Vec<u16> {
     OsStr::new(value)
         .encode_wide()
@@ -565,6 +617,143 @@ fn message_box(hwnd: isize, text: &str, icon: u32) {
 
 fn set_status(hwnd: isize, text: &str) {
     set_text(hwnd, ID_STATUS, text);
+}
+
+/// 带自定义按钮组合的消息框，返回用户点击的按钮 ID（IDYES/IDNO/IDCANCEL 等）
+fn message_box_choice(hwnd: isize, text: &str, flags: u32) -> isize {
+    unsafe {
+        MessageBoxW(
+            hwnd,
+            wide(text).as_ptr(),
+            wide("KeyMouse Rust").as_ptr(),
+            flags,
+        ) as isize
+    }
+}
+
+/// 在 worker 进程内打开的设置界面：以非 0 退出码结束 worker，
+/// supervisor 会自动重启 worker 并加载新配置（托盘短暂消失后恢复）
+/// 在独立 --config 进程中打开的设置界面：结束正在运行的 worker（找不到则启动应用）
+fn restart_app(hwnd: isize) {
+    if WORKER_PROCESS.load(Ordering::SeqCst) {
+        logger::info("restart requested from config GUI; exiting worker for supervisor restart");
+        std::process::exit(3);
+    }
+    if let Some(pid) = find_worker_pid() {
+        logger::info(&format!(
+            "restart requested from standalone config GUI; terminating worker pid={}",
+            pid
+        ));
+        unsafe {
+            const PROCESS_TERMINATE: u32 = 0x0001;
+            let handle = OpenProcess(PROCESS_TERMINATE, 0, pid);
+            if handle != 0 {
+                TerminateProcess(handle, 3);
+                CloseHandle(handle);
+            } else {
+                // 权限不足（worker 提权而设置界面未提权）：通过提权 taskkill 结束，
+                // 会弹出一次 UAC 确认
+                let parameters = wide(&format!("/c taskkill /PID {} /F", pid));
+                ShellExecuteW(
+                    hwnd,
+                    wide("runas").as_ptr(),
+                    wide("cmd.exe").as_ptr(),
+                    parameters.as_ptr(),
+                    std::ptr::null(),
+                    0, // SW_HIDE
+                );
+            }
+        }
+        unsafe {
+            DestroyWindow(hwnd);
+        }
+        return;
+    }
+    // 没有正在运行的应用：直接启动
+    if let Some(exe) = std::env::current_exe().ok() {
+        if crate::win32::relaunch_as_admin(&exe) {
+            unsafe {
+                DestroyWindow(hwnd);
+            }
+        } else {
+            message_box(hwnd, "重启应用失败，请手动启动程序。", MB_ICONERROR);
+        }
+    }
+}
+
+/// 查找正在运行的 worker 进程（keymouse_rust.exe 中父进程也是 keymouse_rust.exe 的那个：
+/// supervisor 拉起 worker，worker 是唯一有 keymouse_rust 父进程的实例）
+fn find_worker_pid() -> Option<u32> {
+    const TH32CS_SNAPPROCESS: u32 = 0x2;
+    unsafe {
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snapshot == 0 || snapshot == -1 {
+            return None;
+        }
+        let mut entry = ProcessEntry32W {
+            dw_size: std::mem::size_of::<ProcessEntry32W>() as u32,
+            cnt_usage: 0,
+            th32_process_id: 0,
+            th32_default_heap_id: 0,
+            th32_module_id: 0,
+            cnt_threads: 0,
+            th32_parent_process_id: 0,
+            pc_pri_class_base: 0,
+            dw_flags: 0,
+            sz_exe_file: [0; 260],
+        };
+        let mut processes: Vec<(u32, u32)> = Vec::new();
+        if Process32FirstW(snapshot, &mut entry) != 0 {
+            loop {
+                let len = entry
+                    .sz_exe_file
+                    .iter()
+                    .position(|unit| *unit == 0)
+                    .unwrap_or(entry.sz_exe_file.len());
+                let name = String::from_utf16_lossy(&entry.sz_exe_file[..len]);
+                if name.eq_ignore_ascii_case("keymouse_rust.exe") {
+                    processes.push((entry.th32_process_id, entry.th32_parent_process_id));
+                }
+                if Process32NextW(snapshot, &mut entry) == 0 {
+                    break;
+                }
+            }
+        }
+        CloseHandle(snapshot);
+        let known: std::collections::HashSet<u32> =
+            processes.iter().map(|(pid, _)| *pid).collect();
+        let self_pid = std::process::id();
+        processes
+            .into_iter()
+            .find(|(pid, parent)| *pid != self_pid && known.contains(parent))
+            .map(|(pid, _)| pid)
+    }
+}
+
+#[repr(C)]
+struct ProcessEntry32W {
+    dw_size: u32,
+    cnt_usage: u32,
+    th32_process_id: u32,
+    th32_default_heap_id: usize,
+    th32_module_id: u32,
+    cnt_threads: u32,
+    th32_parent_process_id: u32,
+    pc_pri_class_base: isize,
+    dw_flags: u32,
+    sz_exe_file: [u16; 260],
+}
+
+/// 保存成功后询问是否立即重启应用使配置生效
+fn prompt_restart_after_save(hwnd: isize) {
+    let choice = message_box_choice(
+        hwnd,
+        "保存成功。是否立即重启应用使新配置生效？\n\n「是」= 立即重启应用\n「否」= 稍后手动重启",
+        MB_YESNO | MB_ICONQUESTION,
+    );
+    if choice == IDYES {
+        restart_app(hwnd);
+    }
 }
 
 fn set_text(hwnd: isize, id: i32, text: &str) {
@@ -814,6 +1003,35 @@ fn label(
     );
 }
 
+/// 右对齐标签：文字贴住控件右缘，宽度富余留在标签左侧
+/// （行标签宽度按 DPI 缩放估算，右对齐可保证文字紧贴后续输入框）
+fn label_right(
+    hwnd: isize,
+    text: &str,
+    x: i32,
+    y: i32,
+    w: i32,
+    id: i32,
+    h_instance: isize,
+    font: isize,
+    page: usize,
+) {
+    control(
+        hwnd,
+        "STATIC",
+        text,
+        WS_CHILD | WS_VISIBLE | SS_RIGHT,
+        x,
+        y,
+        w,
+        20,
+        id,
+        h_instance,
+        font,
+        page,
+    );
+}
+
 fn edit(
     hwnd: isize,
     text: &str,
@@ -885,7 +1103,7 @@ fn button(
     font: isize,
     page: usize,
 ) {
-    control(
+    let child = control(
         hwnd,
         "BUTTON",
         text,
@@ -899,6 +1117,52 @@ fn button(
         font,
         page,
     );
+    if child != 0 {
+        // 点击按钮不抢焦点：避免捕获中的输入框被 WM_KILLFOCUS 取消捕获，
+        // 随后 BN_CLICKED 又把捕获重新启动（表现为「设置」无法结束捕获）
+        unsafe {
+            SetWindowSubclass(child, button_no_focus_proc, 3, 0);
+        }
+    }
+}
+
+/// 按钮子类化：鼠标按下时不激活窗口，且若有捕获进行中，
+/// 把焦点还给捕获中的输入框（标准 BUTTON 会在 WM_LBUTTONDOWN 里 SetFocus 自己）
+extern "system" fn button_no_focus_proc(
+    hwnd: isize,
+    msg: u32,
+    w_param: usize,
+    l_param: isize,
+    _id: usize,
+    _ref: usize,
+) -> isize {
+    const WM_MOUSEACTIVATE: u32 = 0x0021;
+    const WM_LBUTTONDOWN: u32 = 0x0201;
+    const WM_LBUTTONUP: u32 = 0x0202;
+    const MA_NOACTIVATE: isize = 3;
+    match msg {
+        WM_MOUSEACTIVATE => return MA_NOACTIVATE,
+        WM_LBUTTONDOWN => {
+            // 不在这里归还焦点：按钮按下期间被抢走焦点会取消点击状态，
+            // WM_LBUTTONUP 时不再发送 BN_CLICKED（表现为第二次点击「设置」无效果）
+            let result = unsafe { DefSubclassProc(hwnd, msg, w_param, l_param) };
+            return result;
+        }
+        WM_LBUTTONUP => {
+            // 先让默认处理发出 BN_CLICKED（触发启动/提交捕获），再归还焦点，
+            // 键盘输入才能被捕获输入框接收
+            let result = unsafe { DefSubclassProc(hwnd, msg, w_param, l_param) };
+            let capturing = CAPTURE_TARGET.load(Ordering::SeqCst);
+            if capturing != 0 {
+                unsafe {
+                    SetFocus(capturing);
+                }
+            }
+            return result;
+        }
+        _ => {}
+    }
+    unsafe { DefSubclassProc(hwnd, msg, w_param, l_param) }
 }
 
 fn checkbox(
@@ -990,6 +1254,7 @@ fn binding_rows(
             font,
             page,
         );
+        set_edit_readonly(hwnd, ID_BINDING_BASE + *index as i32);
         button(
             hwnd,
             "设置",
@@ -1085,36 +1350,36 @@ fn build_controls(hwnd: isize, h_instance: isize) {
         0,
     );
     // ---------- Page 1: 按键映射 ----------
-    button(
-        hwnd,
-        "添加映射",
-        315,
-        52,
-        100,
-        28,
-        ID_MACRO_ADD,
-        h_instance,
-        font,
-        1,
-    );
+    // 行布局：标签宽度按 DPI 缩放；组间距 sc(8)；
+    // 标签→输入框 6px（右对齐标签，保证肉眼可见的间隙）；
+    // 输入框→设置按钮 4px；「删除」与「保存设置」右缘对齐（x=755）
+    let src_label_x = 18;
+    let src_edit_x = src_label_x + sc(52) + 6;
+    let src_btn_x = src_edit_x + 73 + 4;
+    let tgt_label_x = src_btn_x + 55 + sc(8);
+    let tgt_edit_x = tgt_label_x + sc(52) + 6;
+    let tgt_btn_x = tgt_edit_x + 96 + 4;
+    let note_label_x = tgt_btn_x + 55 + sc(8);
+    let note_edit_x = note_label_x + sc(30) + 6;
     for row in 0..MACRO_ROWS {
-        let y = 94 + row * 38;
-        label(hwnd, "源:", 30, y + 3, 30, 0, h_instance, font, 1);
+        let y = 54 + row * 38;
+        label_right(hwnd, "命令按键:", src_label_x, y + 3, sc(52), 0, h_instance, font, 1);
         edit(
             hwnd,
             "",
-            65,
+            src_edit_x,
             y,
-            70,
+            74,
             ID_MACRO_SRC_BASE + row,
             h_instance,
             font,
             1,
         );
+        set_edit_readonly(hwnd, ID_MACRO_SRC_BASE + row);
         button(
             hwnd,
             "设置",
-            140,
+            src_btn_x,
             y - 1,
             55,
             26,
@@ -1123,22 +1388,23 @@ fn build_controls(hwnd: isize, h_instance: isize) {
             font,
             1,
         );
-        label(hwnd, "目标:", 205, y + 3, 40, 0, h_instance, font, 1);
+        label_right(hwnd, "命令行为:", tgt_label_x, y + 3, sc(52), 0, h_instance, font, 1);
         edit(
             hwnd,
             "",
-            250,
+            tgt_edit_x,
             y,
-            130,
+            96,
             ID_MACRO_TGT_BASE + row,
             h_instance,
             font,
             1,
         );
+        set_edit_readonly(hwnd, ID_MACRO_TGT_BASE + row);
         button(
             hwnd,
             "设置",
-            386,
+            tgt_btn_x,
             y - 1,
             55,
             26,
@@ -1147,13 +1413,13 @@ fn build_controls(hwnd: isize, h_instance: isize) {
             font,
             1,
         );
-        label(hwnd, "备注:", 450, y + 3, 40, 0, h_instance, font, 1);
+        label_right(hwnd, "备注:", note_label_x, y + 3, sc(30), 0, h_instance, font, 1);
         edit(
             hwnd,
             "",
-            495,
+            note_edit_x,
             y,
-            150,
+            698 - note_edit_x,
             ID_MACRO_NOTE_BASE + row,
             h_instance,
             font,
@@ -1162,7 +1428,7 @@ fn build_controls(hwnd: isize, h_instance: isize) {
         button(
             hwnd,
             "删除",
-            652,
+            700,
             y - 1,
             55,
             26,
@@ -1172,6 +1438,18 @@ fn build_controls(hwnd: isize, h_instance: isize) {
             1,
         );
     }
+    // 页面说明（保持完整显示在分页背景边框内）
+    label(
+        hwnd,
+        "最多支持 12 个映射；命令按键只能是单个按键，不支持 Ctrl/Shift 等组合键。",
+        25,
+        525,
+        680,
+        0,
+        h_instance,
+        font,
+        1,
+    );
 
     // ---------- Page 2: 通用设置 ----------
     group_box(hwnd, "系统集成", 25, 48, 440, 102, h_instance, font, 2);
@@ -1254,8 +1532,20 @@ fn build_controls(hwnd: isize, h_instance: isize) {
     );
 
     label(hwnd, "最大日志大小", 483, 115, 100, 0, h_instance, font, 2);
-    edit(hwnd, "", 590, 112, 118, ID_LOG_MAX_SIZE, h_instance, font, 2);
-    label(hwnd, "字节", 712, 115, 36, 0, h_instance, font, 2);
+    edit(hwnd, "", 590, 112, 82, ID_LOG_MAX_SIZE, h_instance, font, 2);
+    label(hwnd, "字节", 676, 115, 26, 0, h_instance, font, 2);
+    button(
+        hwnd,
+        "设置",
+        706,
+        111,
+        44,
+        26,
+        ID_LOG_MAX_SIZE_SET,
+        h_instance,
+        font,
+        2,
+    );
     label(hwnd, "备份数量", 483, 149, 100, 0, h_instance, font, 2);
     button(
         hwnd,
@@ -1363,7 +1653,7 @@ fn build_controls(hwnd: isize, h_instance: isize) {
         font,
         99,
     );
-    label(hwnd, "就绪", 20, 577, 300, ID_STATUS, h_instance, font, 99);
+    label(hwnd, "就绪", 20, 577, 410, ID_STATUS, h_instance, font, 99);
 }
 
 fn default_path(config_path: &Path) -> PathBuf {
@@ -1376,6 +1666,13 @@ fn default_path(config_path: &Path) -> PathBuf {
 }
 
 fn load_values(hwnd: isize, cfg: &Config) {
+    // 加载配置属于程序化写入：抑制 EN_CHANGE 标脏
+    GUI_LOADING.store(true, Ordering::SeqCst);
+    load_values_inner(hwnd, cfg);
+    GUI_LOADING.store(false, Ordering::SeqCst);
+}
+
+fn load_values_inner(hwnd: isize, cfg: &Config) {
     for (index, (action, _)) in BINDINGS.iter().enumerate() {
         let text = cfg
             .combo_for(*action)
@@ -1515,6 +1812,15 @@ fn collect_payload(hwnd: isize) -> Result<Payload, String> {
 
     for (index, (action, label)) in BINDINGS.iter().enumerate() {
         let text = get_text(hwnd, ID_BINDING_BASE + index as i32);
+        if text.trim().is_empty() {
+            // 空绑定 = 显式解绑该动作（加载端回落默认绑定前先移除）
+            updates.push(update(
+                "Keybindings",
+                action.config_key(),
+                String::new(),
+            ));
+            continue;
+        }
         let Some(combo) = config::parse_combo_text(&text) else {
             return Err(format!("按键绑定「{}」无效：{}", label, text));
         };
@@ -1697,12 +2003,39 @@ fn focus_edit(hwnd: isize, edit_id: i32) {
     }
 }
 
+/// 捕获状态下输入框的占位提示
+const CAPTURE_PLACEHOLDER: &str = "请按下按键...";
+
 fn key_state_down(vk: i32) -> bool {
     unsafe { (GetKeyState(vk) as u16 & 0x8000) != 0 }
 }
 
 fn is_modifier_vk(vk: u32) -> bool {
     matches!(vk, 0x10 | 0x11 | 0x12 | 0x5B | 0x5C | 0xA0..=0xA5)
+}
+
+/// 按键捕获专用输入框设为只读：未进入捕获状态时禁止键盘输入/粘贴，
+/// 文本只能由捕获逻辑或加载配置写入
+fn set_edit_readonly(parent: isize, id: i32) {
+    let child = unsafe { GetDlgItem(parent, id) };
+    if child != 0 {
+        unsafe {
+            SendMessageW(child, EM_SETREADONLY, 1, 0);
+        }
+    }
+}
+
+/// 点击「设置」切换捕获：未捕获则开始，正在捕获则以最后按下的键提交绑定
+fn toggle_key_capture(hwnd: isize, edit_id: i32) {
+    let child = unsafe { GetDlgItem(hwnd, edit_id) };
+    if child == 0 {
+        return;
+    }
+    if CAPTURE_TARGET.load(Ordering::SeqCst) == child {
+        commit_key_capture(child);
+    } else {
+        start_key_capture(hwnd, edit_id);
+    }
 }
 
 fn start_key_capture(hwnd: isize, edit_id: i32) {
@@ -1721,10 +2054,190 @@ fn start_key_capture(hwnd: isize, edit_id: i32) {
     CAPTURE_TARGET.store(child, Ordering::SeqCst);
     SWALLOW_CHAR.store(0, Ordering::SeqCst);
     unsafe {
-        SetWindowTextW(child, wide("请按下按键...").as_ptr());
+        // 禁用该输入框的输入法：避免 WM_KEYDOWN 报告 VK_PROCESSKEY（显示 0xE5）
+        // 以及 IME 组合串消息插入编辑框（光标跑到文本前方）
+        let prev = ImmAssociateContext(child, 0);
+        CAPTURE_IMC.store(prev, Ordering::SeqCst);
+        // 占位提示不算修改：不标记脏
+        GUI_LOADING.store(true, Ordering::SeqCst);
+        SetWindowTextW(child, wide(CAPTURE_PLACEHOLDER).as_ptr());
+        GUI_LOADING.store(false, Ordering::SeqCst);
         SetFocus(child);
     }
-    set_status(hwnd, "请按下要绑定的按键，Esc 取消");
+    set_status(hwnd, "按下按键（后按覆盖先按），再点「设置」完成绑定或回退");
+}
+
+/// 结束捕获：以最后显示的按键作为绑定（已即时刷新为规范名）。
+/// 未按过任何键（仍为占位文本）则回退为捕获前的绑定；异常内容同样回退。
+/// 提交的按键若已被其他动作占用，弹窗让用户选择交换/仍要绑定/取消。
+fn commit_key_capture(hwnd: isize) {
+    if CAPTURE_TARGET.swap(0, Ordering::SeqCst) == 0 {
+        return;
+    }
+    SWALLOW_CHAR.store(0, Ordering::SeqCst);
+    let original = CAPTURE_ORIGINAL
+        .lock()
+        .ok()
+        .map(|guard| guard.clone())
+        .unwrap_or_default();
+    let ctrl_id = unsafe { GetDlgCtrlID(hwnd) };
+    let text = window_text(hwnd).trim().to_string();
+    let normalized = if (ID_MACRO_SRC_BASE..ID_MACRO_SRC_BASE + MACRO_ROWS).contains(&ctrl_id) {
+        config::parse_key_text(&text)
+            .map(|vk| config::combo_to_text(Combo { vk, mods: 0 }))
+    } else if (ID_MACRO_TGT_BASE..ID_MACRO_TGT_BASE + MACRO_ROWS).contains(&ctrl_id) {
+        config::parse_macro_target(&text).map(|action| config::macro_to_text(&action))
+    } else {
+        config::parse_combo_text(&text).map(|combo| config::combo_to_text(combo))
+    };
+    let parent = unsafe { GetParent(hwnd) };
+    unsafe {
+        let prev = CAPTURE_IMC.swap(0, Ordering::SeqCst);
+        if prev != 0 {
+            ImmAssociateContext(hwnd, prev);
+        }
+        match normalized {
+            Some(norm) => {
+                // 占用校验：同一按键只能绑定一个动作
+                let conflict = find_binding_conflict(parent, ctrl_id, &norm);
+                if let Some((other_id, other_label)) = conflict {
+                    let can_swap = config::parse_combo_text(&original).is_some();
+                    let conflict_text =
+                        format!("按键「{}」已被「{}」占用。", norm, other_label);
+                    let choice = if can_swap {
+                        message_box_choice(
+                            parent,
+                            &format!(
+                                "{}\n\n「是」= 交换绑定：「{}」将改绑 {}\n「否」= 仍要绑定：「{}」将被清空\n「取消」= 取消本次绑定",
+                                conflict_text, other_label, original, other_label
+                            ),
+                            MB_YESNOCANCEL | MB_ICONQUESTION,
+                        )
+                    } else {
+                        message_box_choice(
+                            parent,
+                            &format!(
+                                "{}\n\n「是」= 仍要绑定：「{}」将被清空\n「否」= 取消本次绑定",
+                                conflict_text, other_label
+                            ),
+                            MB_YESNO | MB_ICONQUESTION,
+                        )
+                    };
+                    let self_label = binding_label(ctrl_id);
+                    let other_edit = unsafe { GetDlgItem(parent, other_id) };
+                    let mut bound = false;
+                    if choice == IDYES && can_swap {
+                        // 交换：对方改绑本次捕获前这个动作的按键
+                        GUI_LOADING.store(true, Ordering::SeqCst);
+                        SetWindowTextW(other_edit, wide(&original).as_ptr());
+                        SetWindowTextW(hwnd, wide(&norm).as_ptr());
+                        GUI_LOADING.store(false, Ordering::SeqCst);
+                        GUI_DIRTY.store(true, Ordering::SeqCst);
+                        if parent != 0 {
+                            set_status(
+                                parent,
+                                &format!(
+                                    "已交换绑定：「{}」={}，「{}」={}",
+                                    self_label, norm, other_label, original
+                                ),
+                            );
+                        }
+                        bound = true;
+                    } else if choice == IDYES || choice == IDNO {
+                        // 仍要绑定：清空对方的绑定
+                        GUI_LOADING.store(true, Ordering::SeqCst);
+                        SetWindowTextW(other_edit, wide("").as_ptr());
+                        SetWindowTextW(hwnd, wide(&norm).as_ptr());
+                        GUI_LOADING.store(false, Ordering::SeqCst);
+                        GUI_DIRTY.store(true, Ordering::SeqCst);
+                        if parent != 0 {
+                            set_status(
+                                parent,
+                                &format!(
+                                    "已绑定按键：{}（「{}」已清空，需要重新绑定）",
+                                    norm, other_label
+                                ),
+                            );
+                        }
+                        bound = true;
+                    }
+                    if !bound {
+                        // 取消本次绑定：恢复捕获前的内容
+                        GUI_LOADING.store(true, Ordering::SeqCst);
+                        SetWindowTextW(hwnd, wide(&original).as_ptr());
+                        GUI_LOADING.store(false, Ordering::SeqCst);
+                        let len = original.chars().count();
+                        SendMessageW(hwnd, EM_SETSEL, len, len as isize);
+                        if parent != 0 {
+                            set_status(parent, "已取消按键捕获");
+                        }
+                    }
+                } else {
+                    // 无冲突：正常提交
+                    GUI_LOADING.store(true, Ordering::SeqCst);
+                    SetWindowTextW(hwnd, wide(&norm).as_ptr());
+                    GUI_LOADING.store(false, Ordering::SeqCst);
+                    if norm != original {
+                        GUI_DIRTY.store(true, Ordering::SeqCst);
+                    }
+                    let len = norm.chars().count();
+                    SendMessageW(hwnd, EM_SETSEL, len, len as isize);
+                    if parent != 0 {
+                        set_status(parent, &format!("已绑定按键：{}", norm));
+                    }
+                }
+            }
+            None => {
+                // 回退原绑定：内容恢复为捕获前，不算修改
+                GUI_LOADING.store(true, Ordering::SeqCst);
+                SetWindowTextW(hwnd, wide(&original).as_ptr());
+                GUI_LOADING.store(false, Ordering::SeqCst);
+                let len = original.chars().count();
+                SendMessageW(hwnd, EM_SETSEL, len, len as isize);
+                if parent != 0 {
+                    if text.is_empty() || text == CAPTURE_PLACEHOLDER {
+                        set_status(parent, "未输入按键，已恢复原绑定");
+                    } else {
+                        set_status(parent, &format!("输入“{}”不是有效按键，已恢复原绑定", text));
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// 查找与提交按键相同的其他动作绑定，返回（对方编辑框 id, 对方动作名）
+fn find_binding_conflict(
+    parent: isize,
+    self_id: i32,
+    norm: &str,
+) -> Option<(i32, &'static str)> {
+    for (index, (_, label)) in BINDINGS.iter().enumerate() {
+        let id = ID_BINDING_BASE + index as i32;
+        if id == self_id {
+            continue;
+        }
+        let text = get_text(parent, id);
+        if text.trim().is_empty() {
+            continue;
+        }
+        if let Some(combo) = config::parse_combo_text(&text) {
+            if config::combo_to_text(combo) == norm {
+                return Some((id, label));
+            }
+        }
+    }
+    None
+}
+
+/// 绑定动作名（用于冲突提示），非键位绑定编辑框返回空串
+fn binding_label(ctrl_id: i32) -> &'static str {
+    let index = (ctrl_id - ID_BINDING_BASE) as usize;
+    if index < BINDINGS.len() {
+        BINDINGS[index].1
+    } else {
+        ""
+    }
 }
 
 fn cancel_key_capture(hwnd: isize) {
@@ -1738,12 +2251,29 @@ fn cancel_key_capture(hwnd: isize) {
         .map(|guard| guard.clone())
         .unwrap_or_default();
     unsafe {
+        let prev = CAPTURE_IMC.swap(0, Ordering::SeqCst);
+        if prev != 0 {
+            ImmAssociateContext(hwnd, prev);
+        }
+        SendMessageW(hwnd, EM_SETREADONLY, 1, 0);
+        // 恢复原绑定：内容回到捕获前，不算修改
+        GUI_LOADING.store(true, Ordering::SeqCst);
         SetWindowTextW(hwnd, wide(&original).as_ptr());
+        GUI_LOADING.store(false, Ordering::SeqCst);
+        let len = original.chars().count();
+        SendMessageW(hwnd, EM_SETSEL, len, len as isize);
     }
     let parent = unsafe { GetParent(hwnd) };
     if parent != 0 {
         set_status(parent, "已取消按键捕获");
     }
+}
+
+/// 是否为按键捕获专用的输入框（键位绑定 + 宏映射源/目标）：不允许直接键入文本
+fn is_capture_only_edit(ctrl_id: i32) -> bool {
+    (ID_BINDING_BASE..ID_BINDING_BASE + ID_BINDING_COUNT).contains(&ctrl_id)
+        || (ID_MACRO_SRC_BASE..ID_MACRO_SRC_BASE + MACRO_ROWS).contains(&ctrl_id)
+        || (ID_MACRO_TGT_BASE..ID_MACRO_TGT_BASE + MACRO_ROWS).contains(&ctrl_id)
 }
 
 extern "system" fn edit_subclass_proc(
@@ -1756,13 +2286,14 @@ extern "system" fn edit_subclass_proc(
 ) -> isize {
     match msg {
         WM_KEYDOWN | WM_SYSKEYDOWN => {
+            // 即时绑定式捕获：每按一个键立即刷新显示（后按的覆盖先按的），
+            // 修饰键（Ctrl/Alt/Shift/Win）单独按下时只显示自身、等待下一个按键组合；
+            // 再次点击「设置」以最后显示的按键提交（空输入则回退原绑定）。
+            // Esc 与普通键一样可捕获绑定；取消/回退走「设置」空提交或焦点离开
             if CAPTURE_TARGET.load(Ordering::SeqCst) == hwnd {
                 let vk = w_param as u32;
-                if vk == 0x1B {
-                    cancel_key_capture(hwnd);
-                    return 0;
-                }
-                if is_modifier_vk(vk) {
+                // 输入法接管的按键（正常情况下 IME 已禁用，此处兜底）
+                if vk == VK_PROCESSKEY {
                     return 0;
                 }
                 let ctrl_id = unsafe { GetDlgCtrlID(hwnd) };
@@ -1783,16 +2314,33 @@ extern "system" fn edit_subclass_proc(
                         mods |= config::MOD_WIN;
                     }
                 }
-                let text = config::combo_to_text(Combo { vk, mods });
-                CAPTURE_TARGET.store(0, Ordering::SeqCst);
-                SWALLOW_CHAR.store(hwnd, Ordering::SeqCst);
-                unsafe {
-                    SetWindowTextW(hwnd, wide(&text).as_ptr());
+                let text = if is_modifier_vk(vk) {
+                    // 只按了修饰键：显示等待中的修饰键组合，不产生绑定
+                    if source_only {
+                        String::new()
+                    } else {
+                        config::mods_to_text(mods)
+                    }
+                } else {
+                    config::combo_to_text(Combo { vk, mods })
+                };
+                if !text.is_empty() {
+                    unsafe {
+                        // 捕获过程的即时显示不算修改：脏标记由提交时统一处理
+                        GUI_LOADING.store(true, Ordering::SeqCst);
+                        SetWindowTextW(hwnd, wide(&text).as_ptr());
+                        GUI_LOADING.store(false, Ordering::SeqCst);
+                        let len = text.chars().count();
+                        SendMessageW(hwnd, EM_SETSEL, len, len as isize);
+                    }
                 }
-                let parent = unsafe { GetParent(hwnd) };
-                if parent != 0 {
-                    set_status(parent, &format!("已捕获按键：{}", text));
-                }
+                return 0;
+            }
+            unsafe { DefSubclassProc(hwnd, msg, w_param, l_param) }
+        }
+        WM_IME_STARTCOMPOSITION | WM_IME_COMPOSITION | WM_IME_ENDCOMPOSITION | WM_IME_CHAR => {
+            // 捕获专用输入框一律吞掉 IME 组合串，防止任何字符插入
+            if is_capture_only_edit(unsafe { GetDlgCtrlID(hwnd) }) {
                 return 0;
             }
             unsafe { DefSubclassProc(hwnd, msg, w_param, l_param) }
@@ -1802,7 +2350,8 @@ extern "system" fn edit_subclass_proc(
                 SWALLOW_CHAR.store(0, Ordering::SeqCst);
                 return 0;
             }
-            if CAPTURE_TARGET.load(Ordering::SeqCst) == hwnd {
+            // 捕获专用输入框一律吞掉字符输入：显示只能由按键即时绑定刷新
+            if is_capture_only_edit(unsafe { GetDlgCtrlID(hwnd) }) {
                 return 0;
             }
             if msg == WM_CHAR && (w_param == 0x0D || w_param == 0x0A) {
@@ -1810,27 +2359,44 @@ extern "system" fn edit_subclass_proc(
             }
             unsafe { DefSubclassProc(hwnd, msg, w_param, l_param) }
         }
-        WM_KILLFOCUS => {
+        WM_TIMER => {
+            if w_param == KM_CAPTURE_TIMER_ID {
+                unsafe {
+                    KillTimer(hwnd, KM_CAPTURE_TIMER_ID);
+                }
+                if CAPTURE_TARGET.load(Ordering::SeqCst) == hwnd
+                    && unsafe { GetFocus() } != hwnd
+                {
+                    cancel_key_capture(hwnd);
+                }
+                return 0;
+            }
+            unsafe { DefSubclassProc(hwnd, msg, w_param, l_param) }
+        }
+        WM_SETFOCUS => {
+            // 焦点回到输入框（点击「设置」后归还，或重新开始捕获），
+            // 撤销尚未触发的延迟取消
             if CAPTURE_TARGET.load(Ordering::SeqCst) == hwnd {
-                cancel_key_capture(hwnd);
+                unsafe {
+                    KillTimer(hwnd, KM_CAPTURE_TIMER_ID);
+                }
+            }
+            unsafe { DefSubclassProc(hwnd, msg, w_param, l_param) }
+        }
+        WM_KILLFOCUS => {
+            // 不同步取消：点击「设置」按钮时会瞬时丢焦点又被还回。
+            // 启动去抖定时器，到时焦点仍未回到输入框才取消捕获。
+            // （投递消息方案不可行：消息会在按钮按下/抬起间隙被派发，
+            //   焦点尚在按钮上，导致 BN_CLICKED 到达前捕获被误取消）
+            if CAPTURE_TARGET.load(Ordering::SeqCst) == hwnd {
+                unsafe {
+                    SetTimer(hwnd, KM_CAPTURE_TIMER_ID, KM_CAPTURE_CANCEL_DELAY_MS, 0);
+                }
             }
             unsafe { DefSubclassProc(hwnd, msg, w_param, l_param) }
         }
         _ => unsafe { DefSubclassProc(hwnd, msg, w_param, l_param) },
     }
-}
-
-fn add_macro_row(hwnd: isize) {
-    for row in 0..MACRO_ROWS {
-        let src = get_text(hwnd, ID_MACRO_SRC_BASE + row);
-        let tgt = get_text(hwnd, ID_MACRO_TGT_BASE + row);
-        if src.trim().is_empty() && tgt.trim().is_empty() {
-            focus_edit(hwnd, ID_MACRO_SRC_BASE + row);
-            set_status(hwnd, &format!("第 {} 行已就绪，请输入源按键和目标", row + 1));
-            return;
-        }
-    }
-    message_box(hwnd, "最多支持 10 条按键映射", MB_ICONERROR);
 }
 
 fn popup_select(hwnd: isize, button_id: i32, items: &[&str]) -> Option<usize> {
@@ -1938,7 +2504,9 @@ fn save_settings(hwnd: isize) {
         message_box(hwnd, &format!("保存失败：{}", e), MB_ICONERROR);
         return;
     }
+    GUI_DIRTY.store(false, Ordering::SeqCst);
     set_status(hwnd, "保存成功，重启程序后生效");
+    prompt_restart_after_save(hwnd);
 }
 
 fn save_defaults(hwnd: isize) {
@@ -1963,7 +2531,34 @@ fn save_defaults(hwnd: isize) {
         message_box(hwnd, &format!("保存默认配置失败：{}", e), MB_ICONERROR);
         return;
     }
+    GUI_DIRTY.store(false, Ordering::SeqCst);
     set_status(hwnd, "已保存为默认配置");
+    prompt_restart_after_save(hwnd);
+}
+
+/// 将当前界面内容写入主配置文件（供关闭时的「保存并重启」使用），成功返回 true
+fn persist_current(hwnd: isize) -> bool {
+    let path = match GUI_PATH.lock().ok().and_then(|p| p.clone()) {
+        Some(path) => path,
+        None => return false,
+    };
+    let payload = match collect_payload(hwnd) {
+        Ok(payload) => payload,
+        Err(e) => {
+            message_box(hwnd, &e, MB_ICONERROR);
+            return false;
+        }
+    };
+    match persist(&path, &payload, true) {
+        Ok(()) => {
+            GUI_DIRTY.store(false, Ordering::SeqCst);
+            true
+        }
+        Err(e) => {
+            message_box(hwnd, &format!("保存失败：{}", e), MB_ICONERROR);
+            false
+        }
+    }
 }
 
 fn restore_defaults(hwnd: isize) {
@@ -1978,6 +2573,8 @@ fn restore_defaults(hwnd: isize) {
         Config::default()
     };
     load_values(hwnd, &cfg);
+    // 恢复默认会改变界面值（相对已保存配置属于未保存修改）
+    GUI_DIRTY.store(true, Ordering::SeqCst);
     set_status(hwnd, "已恢复默认");
 }
 
@@ -1986,13 +2583,17 @@ extern "system" fn wnd_proc(hwnd: isize, msg: u32, w_param: usize, l_param: isiz
         WM_COMMAND => {
             let id = (w_param & 0xFFFF) as i32;
             let code = ((w_param >> 16) & 0xFFFF) as u32;
+            // 编辑框内容变化（用户输入或保存语义的程序化写入）→ 标记未保存修改
+            if code == EN_CHANGE && !GUI_LOADING.load(Ordering::SeqCst) {
+                GUI_DIRTY.store(true, Ordering::SeqCst);
+            }
             if code == BN_CLICKED {
                 if (ID_BIND_SET_BASE..ID_BIND_SET_BASE + ID_BINDING_COUNT).contains(&id) {
-                    start_key_capture(hwnd, ID_BINDING_BASE + (id - ID_BIND_SET_BASE));
+                    toggle_key_capture(hwnd, ID_BINDING_BASE + (id - ID_BIND_SET_BASE));
                 } else if (ID_MACRO_SRC_BTN_BASE..ID_MACRO_SRC_BTN_BASE + MACRO_ROWS).contains(&id) {
-                    start_key_capture(hwnd, ID_MACRO_SRC_BASE + (id - ID_MACRO_SRC_BTN_BASE));
+                    toggle_key_capture(hwnd, ID_MACRO_SRC_BASE + (id - ID_MACRO_SRC_BTN_BASE));
                 } else if (ID_MACRO_TGT_BTN_BASE..ID_MACRO_TGT_BTN_BASE + MACRO_ROWS).contains(&id) {
-                    start_key_capture(hwnd, ID_MACRO_TGT_BASE + (id - ID_MACRO_TGT_BTN_BASE));
+                    toggle_key_capture(hwnd, ID_MACRO_TGT_BASE + (id - ID_MACRO_TGT_BTN_BASE));
                 } else if (ID_MACRO_DEL_BASE..ID_MACRO_DEL_BASE + MACRO_ROWS).contains(&id) {
                     let row = id - ID_MACRO_DEL_BASE;
                     set_text(hwnd, ID_MACRO_SRC_BASE + row, "");
@@ -2006,6 +2607,7 @@ extern "system" fn wnd_proc(hwnd: isize, msg: u32, w_param: usize, l_param: isiz
                             if let Some(index) = popup_select(hwnd, ID_LOG_LEVEL, &levels) {
                                 LOG_LEVEL_INDEX.store(index, Ordering::SeqCst);
                                 set_text(hwnd, ID_LOG_LEVEL, levels[index]);
+                                GUI_DIRTY.store(true, Ordering::SeqCst);
                                 set_status(hwnd, "日志级别已更改，点击「保存设置」生效");
                             }
                         }
@@ -2014,12 +2616,29 @@ extern "system" fn wnd_proc(hwnd: isize, msg: u32, w_param: usize, l_param: isiz
                             if let Some(index) = popup_select(hwnd, ID_LOG_BACKUP, &items) {
                                 LOG_BACKUP_INDEX.store(index, Ordering::SeqCst);
                                 set_text(hwnd, ID_LOG_BACKUP, items[index]);
+                                GUI_DIRTY.store(true, Ordering::SeqCst);
                                 set_status(hwnd, "备份数量已更改，点击「保存设置」生效");
+                            }
+                        }
+                        ID_LOG_MAX_SIZE_SET => {
+                            let labels = ["1 MB", "5 MB", "10 MB", "50 MB", "100 MB", "200 MB"];
+                            let values = [
+                                "1048576",
+                                "5242880",
+                                "10485760",
+                                "52428800",
+                                "104857600",
+                                "209715200",
+                            ];
+                            if let Some(index) = popup_select(hwnd, ID_LOG_MAX_SIZE_SET, &labels) {
+                                set_text(hwnd, ID_LOG_MAX_SIZE, values[index]);
+                                set_status(hwnd, "最大日志大小已更改，点击「保存设置」生效");
                             }
                         }
                         ID_AUTOSTART | ID_RUN_AS_ADMIN | ID_STARTUP_NOTIFICATION => {
                             let next = !is_checked(hwnd, id);
                             set_checked(hwnd, id, next);
+                            GUI_DIRTY.store(true, Ordering::SeqCst);
                             set_status(hwnd, "设置已更改，点击「保存设置」生效");
                         }
                         ID_PICK_MAIN_LOG => {
@@ -2033,10 +2652,10 @@ extern "system" fn wnd_proc(hwnd: isize, msg: u32, w_param: usize, l_param: isiz
                         ID_SAVE => save_settings(hwnd),
                         ID_SAVE_DEFAULT => save_defaults(hwnd),
                         ID_RESTORE_DEFAULT => restore_defaults(hwnd),
-                        ID_MACRO_ADD => add_macro_row(hwnd),
                         ID_CLOSE => {
+                            // 走 WM_CLOSE：未保存修改时先弹确认
                             unsafe {
-                                DestroyWindow(hwnd);
+                                SendMessageW(hwnd, WM_CLOSE, 0, 0);
                             }
                         }
                         _ => {}
@@ -2055,6 +2674,10 @@ extern "system" fn wnd_proc(hwnd: isize, msg: u32, w_param: usize, l_param: isiz
             0
         }
         WM_HSCROLL => {
+            // 滑块拖动属于设置修改
+            if !GUI_LOADING.load(Ordering::SeqCst) {
+                GUI_DIRTY.store(true, Ordering::SeqCst);
+            }
             update_slider_labels(hwnd);
             0
         }
@@ -2091,6 +2714,26 @@ extern "system" fn wnd_proc(hwnd: isize, msg: u32, w_param: usize, l_param: isiz
             GetSysColorBrush(15) as isize
         },
         WM_CLOSE => {
+            if GUI_DIRTY.load(Ordering::SeqCst) {
+                let choice = message_box_choice(
+                    hwnd,
+                    "设置已修改但尚未保存。\n\n「是」= 保存并重启应用\n「否」= 直接关闭（丢弃修改）\n「取消」= 返回设置界面",
+                    MB_YESNOCANCEL | MB_ICONQUESTION,
+                );
+                if choice == IDYES {
+                    if persist_current(hwnd) {
+                        set_status(hwnd, "保存成功，重启程序后生效");
+                        restart_app(hwnd);
+                    }
+                    // 保存失败或未触发重启：留在设置界面
+                } else if choice == IDNO {
+                    unsafe {
+                        DestroyWindow(hwnd);
+                    }
+                }
+                // 取消：留在设置界面
+                return 0;
+            }
             unsafe {
                 DestroyWindow(hwnd);
             }
@@ -2105,7 +2748,15 @@ extern "system" fn wnd_proc(hwnd: isize, msg: u32, w_param: usize, l_param: isiz
             if let Ok(mut states) = CHECK_STATES.lock() {
                 states.clear();
             }
+            GUI_DIRTY.store(false, Ordering::SeqCst);
             crate::win32::trim_working_set();
+            // 独立 --config 进程：窗口销毁后退出消息循环结束进程；
+            // worker 内的设置窗口不能投递 WM_QUIT（会误退整个应用）
+            if !WORKER_PROCESS.load(Ordering::SeqCst) {
+                unsafe {
+                    PostQuitMessage(0);
+                }
+            }
             0
         }
         _ => unsafe { DefWindowProcW(hwnd, msg, w_param, l_param) },

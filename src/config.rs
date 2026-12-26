@@ -170,13 +170,14 @@ impl Config {
 
             match section.as_str() {
                 "keybindings" => {
-                    if let (Some(action), Some(combo)) =
-                        (Action::from_config_key(&key), parse_combo(value))
-                    {
+                    if let Some(action) = Action::from_config_key(&key) {
                         // A config line replaces the action's default/previous binding;
                         // otherwise the old combo would remain and win HashMap lookups.
                         cfg.binds.retain(|_, existing| *existing != action);
-                        cfg.binds.insert(combo, action);
+                        // 空值 = 显式解绑该动作（不回落到默认绑定）
+                        if let Some(combo) = parse_combo(value) {
+                            cfg.binds.insert(combo, action);
+                        }
                     }
                 }
                 "settings" => match key.as_str() {
@@ -491,6 +492,19 @@ fn parse_combo(text: &str) -> Option<Combo> {
             }
         }
     }
+    // 只有修饰符（如 "Shift"）：绑定该功能键本身，取左键 vk
+    if vk.is_none() && mods != 0 {
+        let vk = if mods & MOD_WIN != 0 {
+            0x5B
+        } else if mods & MOD_CTRL != 0 {
+            0xA2
+        } else if mods & MOD_ALT != 0 {
+            0xA4
+        } else {
+            0xA0
+        };
+        return Some(Combo { vk, mods: 0 });
+    }
     Some(Combo { vk: vk?, mods })
 }
 
@@ -539,51 +553,68 @@ pub fn parse_key_text(text: &str) -> Option<u32> {
 }
 
 pub fn combo_to_text(combo: Combo) -> String {
-    let mut parts = Vec::new();
-    if combo.mods & MOD_CTRL != 0 {
-        parts.push("<ctrl>".to_string());
+    let prefix = mods_to_text(combo.mods);
+    let key = key_display_name(combo.vk);
+    if prefix.is_empty() {
+        key
+    } else {
+        format!("{}+{}", prefix, key)
     }
-    if combo.mods & MOD_ALT != 0 {
-        parts.push("<alt>".to_string());
-    }
-    if combo.mods & MOD_SHIFT != 0 {
-        parts.push("<shift>".to_string());
-    }
-    if combo.mods & MOD_WIN != 0 {
-        parts.push("<win>".to_string());
-    }
-    parts.push(vk_to_key(combo.vk));
-    parts.join("+").to_ascii_uppercase()
 }
 
-fn vk_to_key(vk: u32) -> String {
+/// 修饰键组合的显示名（如 "Ctrl+Alt"），顺序与历史格式一致
+pub fn mods_to_text(mods: u8) -> String {
+    let mut parts = Vec::new();
+    if mods & MOD_CTRL != 0 {
+        parts.push("Ctrl");
+    }
+    if mods & MOD_ALT != 0 {
+        parts.push("Alt");
+    }
+    if mods & MOD_SHIFT != 0 {
+        parts.push("Shift");
+    }
+    if mods & MOD_WIN != 0 {
+        parts.push("Win");
+    }
+    parts.join("+")
+}
+
+/// 按键的友好显示名：空格/Enter/Shift 等，字母数字原样，其余回退 0x.. 形式
+fn key_display_name(vk: u32) -> String {
     match vk {
-        0x1B => "esc".to_string(),
-        0x20 => "space".to_string(),
-        0x0D => "enter".to_string(),
-        0x09 => "tab".to_string(),
-        0x08 => "backspace".to_string(),
-        0x14 => "capslock".to_string(),
-        0xA0 => "left_shift".to_string(),
-        0xA1 => "right_shift".to_string(),
-        0xA2 => "left_ctrl".to_string(),
-        0xA3 => "right_ctrl".to_string(),
-        0xA4 => "left_alt".to_string(),
-        0xA5 => "right_alt".to_string(),
-        0xBA => "semicolon".to_string(),
-        0xBB => "equal".to_string(),
-        0xBC => "comma".to_string(),
-        0xBD => "minus".to_string(),
-        0xBE => "period".to_string(),
-        0xBF => "slash".to_string(),
-        0xC0 => "grave".to_string(),
-        0xDB => "bracketleft".to_string(),
-        0xDC => "backslash".to_string(),
-        0xDD => "bracketright".to_string(),
-        0xDE => "apostrophe".to_string(),
-        0x41..=0x5A => ((vk as u8) as char).to_ascii_lowercase().to_string(),
+        0x1B => "Esc".to_string(),
+        0x20 => "Space".to_string(),
+        0x0D => "Enter".to_string(),
+        0x09 => "Tab".to_string(),
+        0x08 => "Backspace".to_string(),
+        0x14 => "CapsLock".to_string(),
+        0xA0 => "左Shift".to_string(),
+        0xA1 => "右Shift".to_string(),
+        0xA2 => "左Ctrl".to_string(),
+        0xA3 => "右Ctrl".to_string(),
+        0xA4 => "左Alt".to_string(),
+        0xA5 => "右Alt".to_string(),
+        0x5B => "左Win".to_string(),
+        0x5C => "右Win".to_string(),
+        0x25 => "←".to_string(),
+        0x26 => "↑".to_string(),
+        0x27 => "→".to_string(),
+        0x28 => "↓".to_string(),
+        0xBA => ";".to_string(),
+        0xBB => "=".to_string(),
+        0xBC => ",".to_string(),
+        0xBD => "-".to_string(),
+        0xBE => ".".to_string(),
+        0xBF => "/".to_string(),
+        0xC0 => "`".to_string(),
+        0xDB => "[".to_string(),
+        0xDC => "\\".to_string(),
+        0xDD => "]".to_string(),
+        0xDE => "'".to_string(),
+        0x41..=0x5A => ((vk as u8) as char).to_string(),
         0x30..=0x39 => ((vk as u8) as char).to_string(),
-        0x70..=0x7B => format!("f{}", vk - 0x70 + 1),
+        0x70..=0x7B => format!("F{}", vk - 0x70 + 1),
         _ => format!("0x{:x}", vk),
     }
 }
@@ -659,24 +690,30 @@ fn parse_key(key: &str) -> Option<u32> {
         "/" | "／" => 0xBF,
         ";" | "；" => 0xBA,
         "'" | "\"" | "‘" | "’" | "“" | "”" => 0xDE,
-        "\\" | "、" => 0xDC,
+        "\\" | "、" | "＼" => 0xDC,
         "-" | "－" => 0xBD,
         "=" | "＝" => 0xBB,
         "`" | "｀" => 0xC0,
         "[" | "［" | "【" => 0xDB,
         "]" | "］" | "】" => 0xDD,
         "esc" | "escape" => 0x1B,
-        "space" | "spacebar" => 0x20,
+        "space" | "spacebar" | "空格" | "空格键" => 0x20,
         "enter" | "return" => 0x0D,
         "tab" => 0x09,
         "backspace" => 0x08,
         "capslock" | "caps_lock" => 0x14,
-        "shift" | "left_shift" => 0xA0,
-        "right_shift" => 0xA1,
-        "ctrl" | "control" | "left_ctrl" => 0xA2,
-        "right_ctrl" => 0xA3,
-        "alt" | "left_alt" => 0xA4,
-        "right_alt" => 0xA5,
+        "←" => 0x25,
+        "↑" => 0x26,
+        "→" => 0x27,
+        "↓" => 0x28,
+        "shift" | "left_shift" | "左shift" | "左shift键" => 0xA0,
+        "right_shift" | "右shift" | "右shift键" => 0xA1,
+        "ctrl" | "control" | "left_ctrl" | "左ctrl" => 0xA2,
+        "right_ctrl" | "右ctrl" => 0xA3,
+        "alt" | "left_alt" | "左alt" => 0xA4,
+        "right_alt" | "右alt" => 0xA5,
+        "left_win" | "左win" => 0x5B,
+        "right_win" | "右win" => 0x5C,
         "semicolon" => 0xBA,
         "equal" => 0xBB,
         "comma" => 0xBC,

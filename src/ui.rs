@@ -11,6 +11,7 @@ use std::sync::{Mutex, OnceLock};
 
 const WM_APP_TRAY: u32 = 0x8000 + 1;
 const WM_APP_TOAST: u32 = 0x8000 + 2;
+const WM_APP_CMD_TOAST: u32 = 0x8000 + 3;
 const WM_PAINT: u32 = 0x000F;
 const WM_DESTROY: u32 = 0x0002;
 const WM_TIMER: u32 = 0x0113;
@@ -59,6 +60,13 @@ static TOAST_SEQ: AtomicU64 = AtomicU64::new(0);
 static TOAST_DRAWN_SEQ: AtomicU64 = AtomicU64::new(0);
 static TOAST_SIZE: Mutex<(i32, i32)> = Mutex::new((0, 0));
 static TOAST_POS: Mutex<(i32, i32)> = Mutex::new((0, 0));
+/// 命令模式备注 toast（显示在模式 toast 下方）
+static CMD_TOAST_HWND: AtomicIsize = AtomicIsize::new(0);
+static CMD_TOAST_TEXT: Mutex<String> = Mutex::new(String::new());
+static CMD_TOAST_SIZE: Mutex<(i32, i32)> = Mutex::new((0, 0));
+static CMD_TOAST_POS: Mutex<(i32, i32)> = Mutex::new((0, 0));
+/// 命令备注文字：与模式 toast 的命令绿同色
+const CMD_TOAST_COLOR: u32 = rgb(90, 230, 110);
 
 pub static TOGGLE_MODE: OnceLock<fn()> = OnceLock::new();
 pub static DISABLE_MODE: OnceLock<fn()> = OnceLock::new();
@@ -976,11 +984,25 @@ fn show_toast(hwnd: isize) {
 const TOAST_ALPHA: u32 = 235;
 
 fn draw_toast(hwnd: isize, text: &str, accent: u32) {
-    let (w, h) = *TOAST_SIZE.lock().unwrap();
+    let size = *TOAST_SIZE.lock().unwrap();
+    let pos = *TOAST_POS.lock().unwrap();
+    draw_layered_toast(hwnd, text, accent, true, size, pos, 34);
+}
+
+/// 通用分层提示绘制：border=false 时无边框（描边颜色与底色一致），
+/// 尺寸/位置/字号由调用方给定（模式 toast 与命令 toast 各自传入）
+fn draw_layered_toast(
+    hwnd: isize,
+    text: &str,
+    accent: u32,
+    border: bool,
+    (w, h): (i32, i32),
+    (pos_x, pos_y): (i32, i32),
+    font_px: i32,
+) {
     if w <= 0 || h <= 0 || text.is_empty() {
         return;
     }
-    let (pos_x, pos_y) = *TOAST_POS.lock().unwrap();
     unsafe {
         let dpi = toast_dpi(hwnd);
         let screen = GetDC(0);
@@ -1006,10 +1028,10 @@ fn draw_toast(hwnd: isize, text: &str, accent: u32) {
         }
         let old_bmp = SelectObject(mem_dc, dib);
 
-        // 圆角底 + 描边（整面绘制，边界即窗口边界）
+        // 圆角底 + 可选描边（整面绘制，边界即窗口边界）
         let corner = 7 * dpi / 96;
         let bg = CreateSolidBrush(rgb(24, 28, 36));
-        let pen = CreatePen(0, 2, accent);
+        let pen = CreatePen(0, 2, if border { accent } else { rgb(24, 28, 36) });
         let old_brush = SelectObject(mem_dc, bg);
         let old_pen = SelectObject(mem_dc, pen);
         RoundRect(mem_dc, 0, 0, w, h, corner * 2, corner * 2);
@@ -1021,7 +1043,7 @@ fn draw_toast(hwnd: isize, text: &str, accent: u32) {
         SetBkMode(mem_dc, 1); // TRANSPARENT
         SetTextColor(mem_dc, accent);
         let font = CreateFontW(
-            -(34 * dpi / 96),
+            -(font_px * dpi / 96),
             0,
             0,
             0,
@@ -1125,6 +1147,111 @@ fn draw_toast(hwnd: isize, text: &str, accent: u32) {
         DeleteObject(dib);
         DeleteDC(mem_dc);
         ReleaseDC(0, screen);
+    }
+}
+
+// ---------- 命令模式备注提示（模式 toast 下方，绿色无边框，显示 1 秒） ----------
+
+extern "system" fn cmd_toast_proc(hwnd: isize, msg: u32, w_param: usize, l_param: isize) -> isize {
+    match msg {
+        WM_APP_CMD_TOAST => {
+            show_cmd_toast(hwnd);
+            0
+        }
+        WM_ERASEBKGND => 1,
+        WM_PAINT => {
+            unsafe {
+                ValidateRect(hwnd, ptr::null());
+            }
+            0
+        }
+        WM_TIMER => {
+            if w_param == 1 {
+                unsafe {
+                    KillTimer(hwnd, 1);
+                    ShowWindow(hwnd, SW_HIDE);
+                }
+            }
+            0
+        }
+        _ => unsafe { DefWindowProcW(hwnd, msg, w_param, l_param) },
+    }
+}
+
+fn show_cmd_toast(hwnd: isize) {
+    let text = CMD_TOAST_TEXT.lock().unwrap().clone();
+    if text.trim().is_empty() {
+        return;
+    }
+    // 命令 toast 字号比模式 toast（34px）小一档
+    const CMD_FONT_PX: i32 = 24;
+    unsafe {
+        let dpi = toast_dpi(hwnd);
+        let font = CreateFontW(
+            -(CMD_FONT_PX * dpi / 96),
+            0,
+            0,
+            0,
+            700,
+            0,
+            0,
+            0,
+            1,
+            0,
+            0,
+            5,
+            0,
+            wide("Microsoft YaHei UI").as_ptr(),
+        );
+        let hdc = GetDC(hwnd);
+        let old = SelectObject(hdc, font);
+        let wide_text = wide(&text);
+        let mut size = Size::default();
+        GetTextExtentPoint32W(hdc, wide_text.as_ptr(), text.chars().count() as i32, &mut size);
+        SelectObject(hdc, old);
+        ReleaseDC(hwnd, hdc);
+        DeleteObject(font);
+
+        let pad_x = 20 * dpi / 96;
+        let pad_y = 12 * dpi / 96;
+        let w = size.cx + pad_x * 2;
+        let h = size.cy + pad_y * 2;
+        *CMD_TOAST_SIZE.lock().unwrap() = (w, h);
+
+        // 定位在模式 toast 正下方（模式 toast 尺寸固定画布，位置已知）
+        let (mode_x, mode_y) = *TOAST_POS.lock().unwrap();
+        let (_, mode_h) = *TOAST_SIZE.lock().unwrap();
+        let fallback_h = 72 * dpi / 96;
+        let pos_y = mode_y + if mode_h > 0 { mode_h } else { fallback_h } + 8 * dpi / 96;
+        *CMD_TOAST_POS.lock().unwrap() = (mode_x, pos_y);
+
+        ShowWindow(hwnd, SW_SHOW);
+        draw_layered_toast(
+            hwnd,
+            &text,
+            CMD_TOAST_COLOR,
+            false,
+            (w, h),
+            (mode_x, pos_y),
+            CMD_FONT_PX,
+        );
+        KillTimer(hwnd, 1);
+        SetTimer(hwnd, 1, 1000, 0);
+    }
+}
+
+/// 命令模式宏执行时调用：在模式 toast 下方显示该命令的备注（备注为空则不显示）
+pub fn show_command_note(note: &str) {
+    let note = note.trim();
+    if note.is_empty() {
+        return;
+    }
+    *CMD_TOAST_TEXT.lock().unwrap() = note.to_string();
+    let cmd = CMD_TOAST_HWND.load(Ordering::SeqCst);
+    if cmd != 0 {
+        unsafe {
+            PostMessageW(cmd, WM_APP_CMD_TOAST, 0, 0);
+        }
     }
 }
 
@@ -1233,6 +1360,41 @@ pub fn init(h_instance: isize) -> Result<isize, String> {
             // 注意：toast 用 UpdateLayeredWindow 逐像素 alpha（alpha 235 预乘进位图），
             // 不能再调用 SetLayeredWindowAttributes，二者互斥。
             TOAST_HWND.store(toast, Ordering::SeqCst);
+        }
+
+        // 命令模式备注 toast 窗口（同样 ULW 渲染，定位在模式 toast 下方）
+        let cmd_class = wide("KeyMouseRustCmdToast");
+        let cmd_wc = WndClassExW {
+            cb_size: mem::size_of::<WndClassExW>() as u32,
+            style: 0,
+            lpfn_wnd_proc: Some(cmd_toast_proc),
+            cb_cls_extra: 0,
+            cb_wnd_extra: 0,
+            h_instance,
+            h_icon: 0,
+            h_cursor: 0,
+            hbr_background: 0,
+            lpsz_menu_name: ptr::null(),
+            lpsz_class_name: cmd_class.as_ptr(),
+            h_icon_sm: 0,
+        };
+        RegisterClassExW(&cmd_wc);
+        let cmd = CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
+            cmd_class.as_ptr(),
+            wide("KeyMouseRustCmdToast").as_ptr(),
+            WS_POPUP,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            h_instance,
+            ptr::null(),
+        );
+        if cmd != 0 {
+            CMD_TOAST_HWND.store(cmd, Ordering::SeqCst);
         }
         Ok(hwnd)
     }
