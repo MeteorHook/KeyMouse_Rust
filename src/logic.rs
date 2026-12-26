@@ -146,6 +146,7 @@ impl ModeState {
     pub fn enter_region_select(&mut self) {
         self.command_mode = false;
         self.region_select = true;
+        self.clear_pressed();
     }
 
     pub fn exit_region_select(&mut self) {
@@ -159,6 +160,7 @@ impl ModeState {
     pub fn enter_command_mode(&mut self) {
         self.region_select = false;
         self.command_mode = true;
+        self.clear_pressed();
     }
 
     pub fn exit_command_mode(&mut self) {
@@ -233,7 +235,8 @@ pub fn combo_matches(combo: Combo, vk: u32, alt: bool, ctrl: bool, shift: bool) 
 pub fn should_handle_action(action: Action, active: bool, was_pressed: bool) -> bool {
     match action {
         Action::ToggleModeHotkey => true,
-        Action::ToggleModeInternal | Action::ExitProgram => active || was_pressed,
+        Action::ToggleModeInternal => active,
+        Action::ExitProgram => active || was_pressed,
         Action::CommandMode | Action::RegionSelect => active || was_pressed,
         _ => active || was_pressed,
     }
@@ -337,7 +340,7 @@ pub fn dispatch_action<S: MouseSink>(
                 }
             }
         }
-        Action::ToggleModeInternal | Action::ToggleModeHotkey => {
+        Action::ToggleModeHotkey => {
             if down && transition {
                 state.toggle(sink);
                 if !state.active() {
@@ -355,6 +358,43 @@ pub fn dispatch_action<S: MouseSink>(
                 crate::ui::update_tray_mode(state.active());
             }
         }
+        Action::ToggleModeInternal => {
+            if down && transition {
+                if state.region_select() {
+                    state.exit_region_select();
+                    crate::ui::hide_region_overlay();
+                    state.clear_pressed();
+                    crate::ui::update_tray_state(
+                        state.active(),
+                        state.command_mode(),
+                        state.region_select(),
+                    );
+                    crate::outln!("[KeyMouse] internal cycle: control mode");
+                    logger::info("internal cycle: control mode");
+                } else if state.command_mode() {
+                    state.exit_command_mode();
+                    state.enter_region_select();
+                    crate::ui::show_region_overlay();
+                    crate::ui::update_tray_state(
+                        state.active(),
+                        state.command_mode(),
+                        state.region_select(),
+                    );
+                    crate::outln!("[KeyMouse] internal cycle: region select mode");
+                    logger::info("internal cycle: region select mode");
+                } else {
+                    state.enter_command_mode();
+                    crate::ui::hide_region_overlay();
+                    crate::ui::update_tray_state(
+                        state.active(),
+                        state.command_mode(),
+                        state.region_select(),
+                    );
+                    crate::outln!("[KeyMouse] internal cycle: command mode");
+                    logger::info("internal cycle: command mode");
+                }
+            }
+        }
         Action::ExitProgram => {
             if down && transition {
                 state.disable(sink);
@@ -366,6 +406,7 @@ pub fn dispatch_action<S: MouseSink>(
             if down && transition {
                 state.enter_command_mode();
                 crate::ui::hide_region_overlay();
+                crate::ui::update_tray_state(state.active(), state.command_mode(), state.region_select());
                 crate::outln!("[KeyMouse] command mode: press a macro key, Esc to cancel");
                 logger::info("entered command mode");
             }
@@ -374,6 +415,7 @@ pub fn dispatch_action<S: MouseSink>(
             if down && transition {
                 state.enter_region_select();
                 crate::ui::show_region_overlay();
+                crate::ui::update_tray_state(state.active(), state.command_mode(), state.region_select());
                 crate::outln!("[KeyMouse] region select: press 1-9, Esc to cancel");
                 logger::info("entered region select mode");
             }

@@ -14,11 +14,13 @@ use std::sync::Mutex;
 const WM_DESTROY: u32 = 0x0002;
 const WM_CLOSE: u32 = 0x0010;
 const WM_SETFONT: u32 = 0x0030;
+const WM_GETFONT: u32 = 0x0031;
 const WM_COMMAND: u32 = 0x0111;
 const WM_HSCROLL: u32 = 0x0114;
 const WM_NOTIFY: u32 = 0x004E;
 const WM_CTLCOLORBTN: u32 = 0x0135;
 const WM_CTLCOLORSTATIC: u32 = 0x0138;
+const WM_CTLCOLOREDIT: u32 = 0x0133;
 
 const WS_OVERLAPPED: u32 = 0x00000000;
 const WS_CAPTION: u32 = 0x00C00000;
@@ -163,10 +165,122 @@ static CAPTURE_ORIGINAL: std::sync::LazyLock<Mutex<String>> =
     std::sync::LazyLock::new(|| Mutex::new(String::new()));
 static LOG_LEVEL_INDEX: AtomicUsize = AtomicUsize::new(1);
 static LOG_BACKUP_INDEX: AtomicUsize = AtomicUsize::new(3);
+static DPI_SCALE_PCT: AtomicUsize = AtomicUsize::new(100);
+static GUI_FONT: AtomicIsize = AtomicIsize::new(0);
+static GUI_BOLD_FONT: AtomicIsize = AtomicIsize::new(0);
+
+/// Detect display scale percent (100 = 100%, 125 = 125%, etc.).
+fn detect_scale_pct() -> usize {
+    unsafe {
+        // Per-monitor aware so Windows does not bitmap-stretch our window.
+        SetProcessDpiAwarenessContext(-4);
+        let point = Point { x: 0, y: 0 };
+        let monitor = MonitorFromPoint(point, 1); // MONITOR_DEFAULTTOPRIMARY
+        let mut scale = 100u32;
+        let sf_ret = GetScaleFactorForMonitor(monitor, &mut scale);
+        let mut pct = 100usize;
+        if sf_ret == 0 && scale > 0 {
+            pct = pct.max(scale.clamp(100, 300) as usize);
+        }
+        let mut dpi_x = 0u32;
+        let mut dpi_y = 0u32;
+        if GetDpiForMonitor(monitor, 0, &mut dpi_x, &mut dpi_y) == 0 && dpi_x > 0 {
+            pct = pct.max(((dpi_x as usize * 100 + 48) / 96).clamp(100, 300));
+        }
+        let dpi = GetDpiForSystem();
+        if dpi > 0 {
+            pct = pct.max(((dpi as usize * 100 + 48) / 96).clamp(100, 300));
+        }
+        pct
+    }
+}
+
+fn scale_pct() -> usize {
+    DPI_SCALE_PCT.load(Ordering::SeqCst)
+}
+
+fn sc(v: i32) -> i32 {
+    ((v as i64 * scale_pct() as i64 + 50) / 100) as i32
+}
+
+fn gui_font() -> isize {
+    let font = GUI_FONT.load(Ordering::SeqCst);
+    if font != 0 {
+        return font;
+    }
+    let pct = scale_pct() as i32;
+    let height = -(11 * pct + 50) / 100;
+    let created = unsafe {
+        CreateFontW(
+            height,
+            0,
+            0,
+            0,
+            400,
+            0,
+            0,
+            0,
+            1, // DEFAULT_CHARSET
+            0,
+            0,
+            5, // CLEARTYPE_QUALITY
+            0,
+            wide("Microsoft YaHei UI").as_ptr(),
+        )
+    };
+    let created = if created == 0 {
+        unsafe { GetStockObject(17) }
+    } else {
+        created
+    };
+    GUI_FONT.store(created, Ordering::SeqCst);
+    created
+}
+
+fn gui_bold_font() -> isize {
+    let font = GUI_BOLD_FONT.load(Ordering::SeqCst);
+    if font != 0 {
+        return font;
+    }
+    let pct = scale_pct() as i32;
+    let height = -(11 * pct + 50) / 100;
+    let created = unsafe {
+        CreateFontW(
+            height,
+            0,
+            0,
+            0,
+            700,
+            0,
+            0,
+            0,
+            1, // DEFAULT_CHARSET
+            0,
+            0,
+            5, // CLEARTYPE_QUALITY
+            0,
+            wide("Microsoft YaHei UI").as_ptr(),
+        )
+    };
+    let created = if created == 0 {
+        unsafe { GetStockObject(17) }
+    } else {
+        created
+    };
+    GUI_BOLD_FONT.store(created, Ordering::SeqCst);
+    created
+}
 
 type WndProc = extern "system" fn(isize, u32, usize, isize) -> isize;
 type SubclassProc =
     extern "system" fn(isize, u32, usize, isize, usize, usize) -> isize;
+
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+struct Point {
+    x: i32,
+    y: i32,
+}
 
 #[repr(C)]
 #[derive(Default, Clone, Copy)]
@@ -322,6 +436,8 @@ extern "system" {
     fn PostMessageW(hwnd: isize, msg: u32, w_param: usize, l_param: isize) -> i32;
     fn GetDC(hwnd: isize) -> isize;
     fn ReleaseDC(hwnd: isize, hdc: isize) -> i32;
+    fn SetWindowPos(hwnd: isize, after: isize, x: i32, y: i32, cx: i32, cy: i32, flags: u32) -> i32;
+    fn FillRect(hdc: isize, rect: *const RectWin, brush: isize) -> i32;
     fn BeginPaint(hwnd: isize, paint: *mut PaintStruct) -> isize;
     fn EndPaint(hwnd: isize, paint: *const PaintStruct) -> i32;
     fn DrawTextW(
@@ -333,6 +449,9 @@ extern "system" {
     ) -> i32;
     fn GetClientRect(hwnd: isize, rect: *mut RectWin) -> i32;
     fn GetWindowRect(hwnd: isize, rect: *mut RectWin) -> i32;
+    fn SetProcessDpiAwarenessContext(context: isize) -> i32;
+    fn GetDpiForSystem() -> u32;
+    fn MonitorFromPoint(pt: Point, flags: u32) -> isize;
     fn SetWindowLongPtrW(hwnd: isize, index: i32, new_long: isize) -> isize;
     fn GetWindowLongPtrW(hwnd: isize, index: i32) -> isize;
     fn OpenClipboard(hwnd: isize) -> i32;
@@ -369,6 +488,33 @@ extern "system" {
     fn SetTextColor(hdc: isize, color: u32) -> u32;
     fn GetTextExtentPoint32W(hdc: isize, text: *const u16, len: i32, size: *mut Size) -> i32;
     fn TextOutW(hdc: isize, x: i32, y: i32, text: *const u16, len: i32) -> i32;
+    fn CreateFontW(
+        height: i32,
+        width: i32,
+        escapement: i32,
+        orientation: i32,
+        weight: i32,
+        italic: u32,
+        underline: u32,
+        strike_out: u32,
+        char_set: u32,
+        out_precision: u32,
+        clip_precision: u32,
+        quality: u32,
+        pitch_and_family: u32,
+        face_name: *const u16,
+    ) -> isize;
+}
+
+#[link(name = "shcore")]
+extern "system" {
+    fn GetScaleFactorForMonitor(monitor: isize, scale: *mut u32) -> i32;
+    fn GetDpiForMonitor(
+        monitor: isize,
+        dpi_type: u32,
+        dpi_x: *mut u32,
+        dpi_y: *mut u32,
+    ) -> i32;
 }
 
 #[link(name = "comctl32")]
@@ -510,6 +656,26 @@ fn show_page(hwnd: isize, page: usize) {
                 ShowWindow(*ctrl, if *ctrl_page == page { SW_SHOW } else { SW_HIDE });
             }
         }
+        // 鼠标点击会把 Tab 控件提到兄弟 Z 序顶端，其重绘会用灰色背景盖掉
+        // 页面控件；这里把 Tab 压回底部并全量重绘——Tab 的显示区会覆盖
+        // 分组框内部等“无窗口负责”的区域，清掉被隐藏页面留下的残影。
+        // 随后按创建顺序（自底向上）强制重绘当前页所有控件，恢复它们的画面。
+        let tab = unsafe { GetDlgItem(hwnd, ID_TAB) };
+        if tab != 0 {
+            unsafe {
+                SetWindowPos(tab, 1, 0, 0, 0, 0, 0x0002 | 0x0001 | 0x0010);
+                InvalidateRect(tab, ptr::null(), 1);
+                UpdateWindow(tab);
+            }
+        }
+        for (ctrl, ctrl_page) in controls.iter() {
+            if *ctrl_page == page {
+                unsafe {
+                    InvalidateRect(*ctrl, ptr::null(), 1);
+                    UpdateWindow(*ctrl);
+                }
+            }
+        }
     }
     unsafe {
         InvalidateRect(hwnd, ptr::null(), 1);
@@ -539,10 +705,10 @@ fn control(
             class.as_ptr(),
             label.as_ptr(),
             style,
-            x,
-            y,
-            w,
-            h,
+            sc(x),
+            sc(y),
+            sc(w),
+            sc(h),
             parent,
             id as isize,
             h_instance,
@@ -578,7 +744,7 @@ fn group_box(
     font: isize,
     page: usize,
 ) {
-    control(
+    let child = control(
         hwnd,
         "BUTTON",
         title,
@@ -592,6 +758,33 @@ fn group_box(
         font,
         page,
     );
+    if child != 0 {
+        unsafe {
+            SetWindowSubclass(child, group_box_proc, 2, 0);
+        }
+    }
+}
+
+// BS_GROUPBOX 只画边框、不擦除内部背景，导致其内部不被任何兄弟窗口覆盖的
+// 区域（如已隐藏的兄弟控件留下的残影）无人重绘；这里让分组框在擦除阶段
+// 填充对话框背景色。其绘制 DC 会被位于其上的兄弟控件裁剪，不会盖住输入框。
+extern "system" fn group_box_proc(
+    hwnd: isize,
+    msg: u32,
+    w_param: usize,
+    l_param: isize,
+    _id: usize,
+    _ref: usize,
+) -> isize {
+    match msg {
+        WM_ERASEBKGND => unsafe {
+            let mut rc = RectWin::default();
+            GetClientRect(hwnd, &mut rc);
+            FillRect(w_param as isize, &rc, GetSysColorBrush(15));
+            1
+        },
+        _ => unsafe { DefSubclassProc(hwnd, msg, w_param, l_param) },
+    }
 }
 
 fn label(
@@ -647,19 +840,36 @@ fn edit(
         page,
     );
     if child != 0 {
-        let margins = 6 | (6 << 16);
+        let pad = sc(6);
+        let margins = pad as isize | ((pad as isize) << 16);
         unsafe {
             SendMessageW(child, EM_SETMARGINS, 0x0001 | 0x0002, margins);
             let mut rc = RectWin::default();
             GetClientRect(child, &mut rc);
+            let line_h = edit_line_height(child);
+            let top = (((rc.bottom - rc.top) - line_h) / 2).max(0);
             let mut fmt = RectWin {
-                left: 6,
-                top: 4,
-                right: rc.right - 6,
-                bottom: rc.bottom - 1,
+                left: pad,
+                top,
+                right: rc.right - pad,
+                bottom: rc.bottom,
             };
             SendMessageW(child, EM_SETRECT, 1, &mut fmt as *mut RectWin as isize);
         }
+    }
+}
+
+fn edit_line_height(hwnd: isize) -> i32 {
+    unsafe {
+        let hdc = GetDC(hwnd);
+        let f = SendMessageW(hwnd, WM_GETFONT, 0, 0);
+        let old = SelectObject(hdc, if f != 0 { f } else { gui_font() });
+        let s = wide("Ag");
+        let mut size = Size::default();
+        GetTextExtentPoint32W(hdc, s.as_ptr(), 2, &mut size);
+        SelectObject(hdc, old);
+        ReleaseDC(hwnd, hdc);
+        size.cy.max(1)
     }
 }
 
@@ -796,7 +1006,7 @@ fn binding_rows(
 }
 
 fn build_controls(hwnd: isize, h_instance: isize) {
-    let font = unsafe { GetStockObject(17) };
+    let font = gui_font();
 
     // Tab control is always visible; page controls are shown/hidden manually.
     control(
@@ -855,6 +1065,24 @@ fn build_controls(hwnd: isize, h_instance: isize) {
         650,
         130,
         78,
+    );
+    control(
+        hwnd,
+        "KeyMouseRustHelpText",
+        concat!(
+            "命令模式：默认H键启动，该模式下只能执行【按键映射】中设置的宏（即此时绑定的鼠标移动按键失效），且执行后自动退回至控制模式。再次按下绑定按键（默认为H）或绑定退出键（默认为ESC）即可退出至控制模式。\r\n\r\n",
+            "区域选择模式：默认F键启动，该模式下只能通过数字按键1～9选定区域（即此时绑定的鼠标移动按键失效），且执行后自动退回至控制模式。再次按下绑定按键（默认为F）或绑定退出键（默认为ESC）即可退出至控制模式。\r\n\r\n",
+            "内部切换：默认Q键，启动控制模式时，按下默认切换键（默认为Q）则进行命令模式，区域选择模式，控制模式的循环切换。"
+        ),
+        WS_CHILD | WS_VISIBLE,
+        410,
+        284,
+        345,
+        258,
+        0,
+        h_instance,
+        font,
+        0,
     );
     // ---------- Page 1: 按键映射 ----------
     button(
@@ -1011,13 +1239,13 @@ fn build_controls(hwnd: isize, h_instance: isize) {
     label(hwnd, "", 372, 495, 60, ID_VAL_DELAY, h_instance, font, 2);
 
     group_box(hwnd, "日志设置", 470, 48, 290, 279, h_instance, font, 2);
-    label(hwnd, "日志级别", 483, 81, 125, 0, h_instance, font, 2);
+    label(hwnd, "日志级别", 483, 81, 100, 0, h_instance, font, 2);
     button(
         hwnd,
         "INFO",
-        610,
+        590,
         78,
-        100,
+        160,
         26,
         ID_LOG_LEVEL,
         h_instance,
@@ -1025,16 +1253,16 @@ fn build_controls(hwnd: isize, h_instance: isize) {
         2,
     );
 
-    label(hwnd, "最大日志大小", 483, 115, 125, 0, h_instance, font, 2);
-    edit(hwnd, "", 610, 112, 80, ID_LOG_MAX_SIZE, h_instance, font, 2);
-    label(hwnd, "字节", 693, 115, 30, 0, h_instance, font, 2);
-    label(hwnd, "备份数量", 483, 149, 125, 0, h_instance, font, 2);
+    label(hwnd, "最大日志大小", 483, 115, 100, 0, h_instance, font, 2);
+    edit(hwnd, "", 590, 112, 118, ID_LOG_MAX_SIZE, h_instance, font, 2);
+    label(hwnd, "字节", 712, 115, 36, 0, h_instance, font, 2);
+    label(hwnd, "备份数量", 483, 149, 100, 0, h_instance, font, 2);
     button(
         hwnd,
         "5",
-        610,
+        590,
         146,
-        100,
+        160,
         26,
         ID_LOG_BACKUP,
         h_instance,
@@ -1102,7 +1330,7 @@ fn build_controls(hwnd: isize, h_instance: isize) {
     button(
         hwnd,
         "恢复默认",
-        390,
+        450,
         570,
         95,
         30,
@@ -1114,7 +1342,7 @@ fn build_controls(hwnd: isize, h_instance: isize) {
     button(
         hwnd,
         "保存为默认",
-        495,
+        555,
         570,
         95,
         30,
@@ -1126,7 +1354,7 @@ fn build_controls(hwnd: isize, h_instance: isize) {
     button(
         hwnd,
         "保存设置",
-        600,
+        660,
         570,
         95,
         30,
@@ -1854,6 +2082,10 @@ extern "system" fn wnd_proc(hwnd: isize, msg: u32, w_param: usize, l_param: isiz
             }
             0
         }
+        WM_CTLCOLOREDIT => unsafe {
+            SetBkMode(w_param as isize, TRANSPARENT_BK);
+            GetStockObject(0) as isize // WHITE_BRUSH
+        },
         WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => unsafe {
             SetBkMode(w_param as isize, TRANSPARENT_BK);
             GetSysColorBrush(15) as isize
@@ -1892,6 +2124,10 @@ pub fn open(path: PathBuf) {
         return;
     }
 
+    let scale_pct = detect_scale_pct();
+    DPI_SCALE_PCT.store(scale_pct, Ordering::SeqCst);
+    gui_font();
+
     let cfg = Config::load_from_path(&path);
     if let Ok(mut guard) = GUI_PATH.lock() {
         *guard = Some(path);
@@ -1910,6 +2146,7 @@ pub fn open(path: PathBuf) {
     }
     register_control_class(h_instance, "KeyMouseRustSlider", slider_proc);
     register_control_class(h_instance, "KeyMouseRustCopyText", copy_text_proc);
+    register_control_class(h_instance, "KeyMouseRustHelpText", help_text_proc);
 
     let class_name = wide("KeyMouseRustConfig");
     let wc = WndClassExW {
@@ -1940,10 +2177,10 @@ pub fn open(path: PathBuf) {
             class_name.as_ptr(),
             wide("KeyMouse 设置").as_ptr(),
             WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN,
-            180,
-            110,
-            790,
-            660,
+            sc(180),
+            sc(110),
+            sc(790),
+            sc(660),
             0,
             0,
             h_instance,
@@ -2007,8 +2244,8 @@ fn slider_set_value_from_x(hwnd: isize, x: i32) {
     unsafe {
         GetClientRect(hwnd, &mut rect);
     }
-    let usable = (rect.right - rect.left - 20).max(1);
-    let ratio = ((x - 10).clamp(0, usable) as f64) / usable as f64;
+    let usable = (rect.right - rect.left - sc(20)).max(1);
+    let ratio = ((x - sc(10)).clamp(0, usable) as f64) / usable as f64;
     let value = data.min as f64 + ratio * (data.max - data.min) as f64;
     data.pos = value.round() as i32;
     unsafe {
@@ -2033,13 +2270,13 @@ fn paint_slider(hwnd: isize) {
         return;
     }
     let mid_y = (rect.top + rect.bottom) / 2;
-    let left = rect.left + 10;
-    let right = rect.right - 10;
+    let left = rect.left + sc(10);
+    let right = rect.right - sc(10);
     let usable = (right - left).max(1);
     let x = left + ((data.pos - data.min) as f64 * usable as f64 / (data.max - data.min).max(1) as f64).round() as i32;
 
     unsafe {
-        let pen = CreatePen(0, 3, rgb(205, 205, 205));
+        let pen = CreatePen(0, sc(3), rgb(205, 205, 205));
         let old_pen = SelectObject(hdc, pen);
         MoveToEx(hdc, left, mid_y, ptr::null_mut());
         LineTo(hdc, right, mid_y);
@@ -2050,7 +2287,7 @@ fn paint_slider(hwnd: isize) {
         let border = CreatePen(0, 1, rgb(29, 78, 216));
         let old_brush = SelectObject(hdc, brush);
         let old_border = SelectObject(hdc, border);
-        RoundRect(hdc, x - 7, mid_y - 9, x + 7, mid_y + 9, 5, 5);
+        RoundRect(hdc, x - sc(7), mid_y - sc(9), x + sc(7), mid_y + sc(9), sc(5), sc(5));
         SelectObject(hdc, old_brush);
         SelectObject(hdc, old_border);
         DeleteObject(brush);
@@ -2137,9 +2374,9 @@ fn char_index_at_point(hwnd: isize, data: &CopyTextData, x: i32, y: i32) -> usiz
         return data.text.chars().count();
     }
     unsafe {
-        SelectObject(hdc, GetStockObject(17));
+        SelectObject(hdc, gui_font());
     }
-    let line_height = 18i32;
+    let line_height = sc(18);
     let line_index = (y.max(0) / line_height) as usize;
     let mut offset = 0usize;
     let mut result = data.text.chars().count();
@@ -2154,7 +2391,7 @@ fn char_index_at_point(hwnd: isize, data: &CopyTextData, x: i32, y: i32) -> usiz
                 unsafe {
                     GetTextExtentPoint32W(hdc, wide_prefix.as_ptr(), count as i32, &mut size);
                 }
-                if size.cx <= x - 10 {
+                if size.cx <= x - sc(10) {
                     best = count;
                 } else {
                     break;
@@ -2191,18 +2428,18 @@ fn paint_copy_text(hwnd: isize) {
         let pen = CreatePen(0, 1, rgb(190, 195, 205));
         let old_brush = SelectObject(hdc, brush);
         let old_pen = SelectObject(hdc, pen);
-        RoundRect(hdc, rect.left, rect.top, rect.right - 1, rect.bottom - 1, 10, 10);
+        RoundRect(hdc, rect.left, rect.top, rect.right - 1, rect.bottom - 1, sc(10), sc(10));
         SelectObject(hdc, old_brush);
         SelectObject(hdc, old_pen);
         DeleteObject(brush);
         DeleteObject(pen);
 
-        SelectObject(hdc, GetStockObject(17));
+        SelectObject(hdc, gui_font());
         SetBkMode(hdc, TRANSPARENT_BK);
         SetTextColor(hdc, rgb(35, 40, 50));
     }
 
-    let line_height = 18i32;
+    let line_height = sc(18);
     let lines: Vec<&str> = data.text.split('\n').collect();
     let single_line = lines.len() == 1;
     let sel_a = data.sel_start.min(data.sel_end);
@@ -2223,12 +2460,12 @@ fn paint_copy_text(hwnd: isize) {
         let x_pos = if single_line {
             rect.left + (rect.right - rect.left - line_size.cx) / 2
         } else {
-            rect.left + 10
+            rect.left + sc(10)
         };
         let y_pos = if single_line {
             rect.top + (rect.bottom - rect.top - line_size.cy) / 2
         } else {
-            rect.top + 8 + index as i32 * line_height
+            rect.top + sc(8) + index as i32 * line_height
         };
         unsafe {
             TextOutW(hdc, x_pos, y_pos, text_wide.as_ptr(), chars.len() as i32);
@@ -2430,6 +2667,239 @@ fn window_text(hwnd: isize) -> String {
     }
 }
 
+const HELP_TITLE_RUNS: [&str; 3] = ["命令模式：", "区域选择模式：", "内部切换："];
+
+fn paint_help_text(hwnd: isize, text: &str) {
+    let mut rect = RectWin::default();
+    unsafe {
+        GetClientRect(hwnd, &mut rect);
+    }
+    let mut paint = PaintStruct::default();
+    let hdc = unsafe { BeginPaint(hwnd, &mut paint) };
+    if hdc == 0 {
+        return;
+    }
+    unsafe {
+        let brush = CreateSolidBrush(rgb(255, 255, 255));
+        let pen = CreatePen(0, 1, rgb(190, 195, 205));
+        let old_brush = SelectObject(hdc, brush);
+        let old_pen = SelectObject(hdc, pen);
+        RoundRect(hdc, rect.left, rect.top, rect.right - 1, rect.bottom - 1, sc(10), sc(10));
+        SelectObject(hdc, old_brush);
+        SelectObject(hdc, old_pen);
+        DeleteObject(brush);
+        DeleteObject(pen);
+
+        SetBkMode(hdc, TRANSPARENT_BK);
+        SetTextColor(hdc, rgb(35, 40, 50));
+    }
+
+    let pad_x = sc(12);
+    let pad_y = sc(9);
+    let max_width = (rect.right - rect.left - pad_x * 2).max(1);
+    let line_height = sc(19);
+    let paragraph_gap = sc(9);
+    let bold_font = gui_bold_font();
+    let normal_font = gui_font();
+
+    // 按指定字体测量文本宽度
+    fn measure(hdc: isize, bold: bool, text: &str, bold_font: isize, normal_font: isize) -> i32 {
+        unsafe {
+            let old = SelectObject(hdc, if bold { bold_font } else { normal_font });
+            let wide_text = wide(text);
+            let mut size = Size::default();
+            GetTextExtentPoint32W(
+                hdc,
+                wide_text.as_ptr(),
+                text.chars().count() as i32,
+                &mut size,
+            );
+            SelectObject(hdc, old);
+            size.cx
+        }
+    }
+
+    // 绘制一行（由若干常规/加粗分段组成）
+    fn draw_line(
+        hdc: isize,
+        x: i32,
+        y: i32,
+        line: &[(bool, String)],
+        bold_font: isize,
+        normal_font: isize,
+    ) -> i32 {
+        let mut cursor = x;
+        for (bold, seg) in line {
+            let seg_w = measure(hdc, *bold, seg, bold_font, normal_font);
+            let seg_wide = wide(seg);
+            unsafe {
+                SelectObject(hdc, if *bold { bold_font } else { normal_font });
+                TextOutW(hdc, cursor, y, seg_wide.as_ptr(), seg.chars().count() as i32);
+            }
+            cursor += seg_w;
+        }
+        cursor - x
+    }
+
+    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    let mut y = rect.top + pad_y;
+    for paragraph in normalized.split('\n') {
+        if paragraph.is_empty() {
+            y += paragraph_gap;
+            continue;
+        }
+        // 标题前缀（含冒号）用粗体，其余为常规体
+        let mut runs: Vec<(bool, String)> = Vec::new();
+        let mut body = paragraph;
+        for title in HELP_TITLE_RUNS {
+            if body.starts_with(title) {
+                runs.push((true, title.to_string()));
+                body = &body[title.len()..];
+                break;
+            }
+        }
+        if !body.is_empty() {
+            runs.push((false, body.to_string()));
+        }
+
+        // 逐字符换行，行由分段组成，按各段实际宽度累计
+        let mut line: Vec<(bool, String)> = Vec::new();
+        let mut line_width = 0i32;
+        for (bold, run) in &runs {
+            for ch in run.chars() {
+                let (merged, prev_last_w, cand_w, candidate) = match line.last() {
+                    Some((b, s)) if *b == *bold => {
+                        let mut candidate = s.clone();
+                        candidate.push(ch);
+                        let prev_w = measure(hdc, *bold, s, bold_font, normal_font);
+                        let cand_w = measure(hdc, *bold, &candidate, bold_font, normal_font);
+                        (true, prev_w, cand_w, candidate)
+                    }
+                    _ => {
+                        let cand_w = measure(hdc, *bold, &ch.to_string(), bold_font, normal_font);
+                        (false, 0, cand_w, ch.to_string())
+                    }
+                };
+                let new_line_width = if merged {
+                    line_width - prev_last_w + cand_w
+                } else {
+                    line_width + cand_w
+                };
+                if !line.is_empty() && new_line_width > max_width {
+                    draw_line(hdc, rect.left + pad_x, y, &line, bold_font, normal_font);
+                    y += line_height;
+                    line.clear();
+                    // 断行后新行只从当前字符开始（该字符总是新起一个分段）
+                    let w = measure(hdc, *bold, &ch.to_string(), bold_font, normal_font);
+                    line_width = w;
+                    line.push((*bold, ch.to_string()));
+                } else {
+                    if merged {
+                        if let Some((_, s)) = line.last_mut() {
+                            s.push(ch);
+                        }
+                    } else {
+                        line.push((*bold, candidate));
+                    }
+                    line_width = new_line_width;
+                }
+            }
+        }
+        if !line.is_empty() {
+            draw_line(hdc, rect.left + pad_x, y, &line, bold_font, normal_font);
+            y += line_height;
+        }
+        y += sc(4);
+    }
+    unsafe {
+        EndPaint(hwnd, &paint);
+    }
+}
+
+#[repr(C)]
+struct CreateStructW {
+    lp_create_params: isize,
+    h_instance: isize,
+    h_menu: isize,
+    hwnd_parent: isize,
+    cy: i32,
+    cx: i32,
+    y: i32,
+    x: i32,
+    style: u32,
+    lpsz_name: *const u16,
+    lpsz_class: *const u16,
+    dw_ex_style: u32,
+}
+
+extern "system" fn help_text_proc(hwnd: isize, msg: u32, w_param: usize, l_param: isize) -> isize {
+    match msg {
+        WM_CREATE => {
+            let mut text = String::new();
+            let cs = unsafe { &*(l_param as *const CreateStructW) };
+            if !cs.lpsz_name.is_null() {
+                unsafe {
+                    let raw = cs.lpsz_name;
+                    let mut len = 0usize;
+                    while *raw.add(len) != 0 {
+                        len += 1;
+                    }
+                    text = String::from_utf16_lossy(std::slice::from_raw_parts(raw, len));
+                }
+            }
+            let data = Box::new(text);
+            unsafe {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(data) as isize);
+            }
+            0
+        }
+        WM_NCDESTROY => {
+            let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) };
+            if ptr != 0 {
+                drop(unsafe { Box::from_raw(ptr as *mut String) });
+            }
+            0
+        }
+        WM_SETTEXT => {
+            let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut String };
+            if !ptr.is_null() {
+                let raw = l_param as *const u16;
+                let mut text = String::new();
+                if !raw.is_null() {
+                    unsafe {
+                        let mut len = 0usize;
+                        while *raw.add(len) != 0 {
+                            len += 1;
+                        }
+                        text = String::from_utf16_lossy(std::slice::from_raw_parts(raw, len));
+                    }
+                }
+                unsafe {
+                    *ptr = text;
+                    InvalidateRect(hwnd, ptr::null(), 1);
+                }
+            }
+            1
+        }
+        WM_ERASEBKGND => 1,
+        WM_PAINT => {
+            let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut String };
+            if !ptr.is_null() {
+                let text = unsafe { (*ptr).clone() };
+                paint_help_text(hwnd, &text);
+            } else {
+                unsafe {
+                    let mut paint = PaintStruct::default();
+                    BeginPaint(hwnd, &mut paint);
+                    EndPaint(hwnd, &paint);
+                }
+            }
+            0
+        }
+        _ => unsafe { DefWindowProcW(hwnd, msg, w_param, l_param) },
+    }
+}
+
 fn draw_button(di: &DrawItemStruct) {
     let text = wide(&window_text(di.hwnd_item));
     let mut rect = di.rc_item;
@@ -2440,12 +2910,12 @@ fn draw_button(di: &DrawItemStruct) {
         let old_pen = SelectObject(di.hdc, shadow_pen);
         RoundRect(
             di.hdc,
-            rect.left + 1,
-            rect.top + 3,
-            rect.right - 1,
-            rect.bottom + 1,
-            10,
-            10,
+            rect.left + sc(1),
+            rect.top + sc(3),
+            rect.right - sc(1),
+            rect.bottom + sc(1),
+            sc(10),
+            sc(10),
         );
         SelectObject(di.hdc, old_brush);
         SelectObject(di.hdc, old_pen);
@@ -2458,27 +2928,27 @@ fn draw_button(di: &DrawItemStruct) {
         let old_pen = SelectObject(di.hdc, pen);
         RoundRect(
             di.hdc,
-            rect.left + 1,
-            rect.top + 1,
-            rect.right - 1,
-            rect.bottom - 2,
-            9,
-            9,
+            rect.left + sc(1),
+            rect.top + sc(1),
+            rect.right - sc(1),
+            rect.bottom - sc(2),
+            sc(9),
+            sc(9),
         );
         let highlight_pen = CreatePen(0, 1, rgb(255, 255, 255));
         let prev_pen = SelectObject(di.hdc, highlight_pen);
-        MoveToEx(di.hdc, rect.left + 8, rect.top + 2, ptr::null_mut());
-        LineTo(di.hdc, rect.right - 8, rect.top + 2);
+        MoveToEx(di.hdc, rect.left + sc(8), rect.top + sc(2), ptr::null_mut());
+        LineTo(di.hdc, rect.right - sc(8), rect.top + sc(2));
         SelectObject(di.hdc, prev_pen);
         DeleteObject(highlight_pen);
 
         let full_rect = rect;
         let is_dropdown = matches!(di.ctl_id as i32, ID_LOG_LEVEL | ID_LOG_BACKUP);
-        rect.left += 2;
-        rect.right -= 2;
-        rect.top -= 1;
+        rect.left += sc(2);
+        rect.right -= sc(2);
+        rect.top -= sc(1);
         if is_dropdown {
-            rect.right -= 22;
+            rect.right -= sc(22);
         }
         SetBkMode(di.hdc, TRANSPARENT_BK);
         SetTextColor(di.hdc, rgb(35, 40, 50));
@@ -2492,9 +2962,9 @@ fn draw_button(di: &DrawItemStruct) {
         if is_dropdown {
             let arrow = wide("▼");
             let mut arrow_rect = full_rect;
-            arrow_rect.left = arrow_rect.right - 24;
-            arrow_rect.right -= 8;
-            arrow_rect.top -= 1;
+            arrow_rect.left = arrow_rect.right - sc(24);
+            arrow_rect.right -= sc(8);
+            arrow_rect.top -= sc(1);
             SetTextColor(di.hdc, rgb(70, 80, 95));
             DrawTextW(
                 di.hdc,
@@ -2514,8 +2984,9 @@ fn draw_button(di: &DrawItemStruct) {
 fn draw_checkbox(di: &DrawItemStruct) {
     let checked = is_checked(0, di.ctl_id as i32);
     let text = wide(&window_text(di.hwnd_item));
-    let box_left = di.rc_item.left + 3;
-    let box_top = di.rc_item.top + (di.rc_item.bottom - di.rc_item.top - 16) / 2;
+    let box_size = sc(16);
+    let box_left = di.rc_item.left + sc(3);
+    let box_top = di.rc_item.top + (di.rc_item.bottom - di.rc_item.top - box_size) / 2;
     unsafe {
         let brush = CreateSolidBrush(if checked {
             rgb(37, 99, 235)
@@ -2525,13 +2996,13 @@ fn draw_checkbox(di: &DrawItemStruct) {
         let pen = CreatePen(0, 1, rgb(37, 99, 235));
         let old_brush = SelectObject(di.hdc, brush);
         let old_pen = SelectObject(di.hdc, pen);
-        Rectangle(di.hdc, box_left, box_top, box_left + 16, box_top + 16);
+        Rectangle(di.hdc, box_left, box_top, box_left + box_size, box_top + box_size);
         if checked {
-            let white_pen = CreatePen(0, 2, rgb(255, 255, 255));
+            let white_pen = CreatePen(0, sc(2), rgb(255, 255, 255));
             let prev_pen = SelectObject(di.hdc, white_pen);
-            MoveToEx(di.hdc, box_left + 4, box_top + 8, ptr::null_mut());
-            LineTo(di.hdc, box_left + 7, box_top + 12);
-            LineTo(di.hdc, box_left + 13, box_top + 4);
+            MoveToEx(di.hdc, box_left + sc(4), box_top + sc(8), ptr::null_mut());
+            LineTo(di.hdc, box_left + sc(7), box_top + sc(12));
+            LineTo(di.hdc, box_left + sc(13), box_top + sc(4));
             SelectObject(di.hdc, prev_pen);
             DeleteObject(white_pen);
         }
@@ -2541,7 +3012,7 @@ fn draw_checkbox(di: &DrawItemStruct) {
         DeleteObject(pen);
 
         let mut text_rect = di.rc_item;
-        text_rect.left += 24;
+        text_rect.left += sc(24);
         SetBkMode(di.hdc, TRANSPARENT_BK);
         SetTextColor(di.hdc, rgb(35, 40, 50));
         DrawTextW(
@@ -2573,7 +3044,7 @@ fn draw_tab_item(di: &DrawItemStruct) {
         Rectangle(di.hdc, rect.left, rect.top, rect.right, rect.bottom);
         SetBkMode(di.hdc, TRANSPARENT_BK);
         SetTextColor(di.hdc, if selected { rgb(255, 255, 255) } else { rgb(50, 55, 65) });
-        rect.top += 2;
+        rect.top += sc(2);
         DrawTextW(
             di.hdc,
             text.as_ptr(),

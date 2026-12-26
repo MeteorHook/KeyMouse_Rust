@@ -475,8 +475,8 @@ fn parse_combo(text: &str) -> Option<Combo> {
     let mut mods = 0u8;
     let mut vk = None;
     for part in text.split('+') {
-        let part = part.trim();
-        match part {
+        let part = part.trim().to_ascii_lowercase();
+        match part.as_str() {
             "<alt>" | "alt" => mods |= MOD_ALT,
             "<ctrl>" | "ctrl" | "control" => mods |= MOD_CTRL,
             "<shift>" | "shift" => mods |= MOD_SHIFT,
@@ -553,7 +553,7 @@ pub fn combo_to_text(combo: Combo) -> String {
         parts.push("<win>".to_string());
     }
     parts.push(vk_to_key(combo.vk));
-    parts.join("+")
+    parts.join("+").to_ascii_uppercase()
 }
 
 fn vk_to_key(vk: u32) -> String {

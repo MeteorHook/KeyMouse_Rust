@@ -1,6 +1,6 @@
 #![windows_subsystem = "windows"]
 
-use keymouse_rust::config::{Action, Config, MacroAction};
+use keymouse_rust::config::{Action, Combo, Config, MacroAction};
 use keymouse_rust::logic::{self, ModeState, MouseSink};
 use keymouse_rust::{autostart, config_gui, logger, single_instance::SingleInstance, supervisor, ui};
 use keymouse_rust::win32::*;
@@ -17,12 +17,17 @@ fn cfg() -> &'static Config {
     CONFIG.get().expect("config not initialized")
 }
 
-fn mark_swallow(vk: u32) {
+fn clear_swallow() {
     if let Ok(mut swallow) = SWALLOW.lock() {
-        if let Some(flag) = swallow.get_mut(vk as usize) {
-            *flag = true;
-        }
+        *swallow = [false; 256];
     }
+}
+
+fn bound_combo(action: Action) -> Option<Combo> {
+    cfg()
+        .binds
+        .iter()
+        .find_map(|(combo, bound)| if *bound == action { Some(*combo) } else { None })
 }
 
 struct Win32Sink;
@@ -48,6 +53,14 @@ extern "system" fn hook_proc(code: i32, w_param: WPARAM, l_param: LPARAM) -> LRE
         }
 
         let kb = unsafe { &*(l_param as *const KBDLLHOOKSTRUCT) };
+
+        // Ignore injected keystrokes (e.g. SendInput from send_keys macros).
+        // Otherwise our own SWALLOW table / state machine would eat the macro's
+        // injected keys and corrupt pressed state for the source key.
+        if kb.flags & 0x10 != 0 {
+            return unsafe { CallNextHookEx(0, code, w_param, l_param) };
+        }
+
         let down = w_param == WM_KEYDOWN || w_param == WM_SYSKEYDOWN;
         let up = w_param == WM_KEYUP || w_param == WM_SYSKEYUP;
 
@@ -77,21 +90,81 @@ extern "system" fn hook_proc(code: i32, w_param: WPARAM, l_param: LPARAM) -> LRE
             let was_pressed = state.is_pressed(kb.vk_code);
             let mut handled = false;
 
+            // Global toggle hotkey (default Alt+A) has priority in every mode,
+            // including command mode and region-select mode, so it can always
+            // be used to escape back to NORMAL.
+            let toggle_combo = bound_combo(Action::ToggleModeHotkey);
+            if let Some(combo) = toggle_combo {
+                if logic::combo_matches(combo, kb.vk_code, alt, ctrl, shift) {
+                    let transition = state.set_pressed(kb.vk_code, down);
+                    if down && transition {
+                        state.toggle(&sink);
+                        if !state.active() {
+                            ui::hide_region_overlay();
+                        }
+                        clear_swallow();
+                        ui::update_tray_mode(state.active());
+                        keymouse_rust::outln!(
+                            "[KeyMouse] control mode {} (global hotkey)",
+                            if state.active() { "ON" } else { "OFF" }
+                        );
+                        logger::info(if state.active() {
+                            "control mode ON (global hotkey)"
+                        } else {
+                            "control mode OFF (global hotkey)"
+                        });
+                    }
+                    drop(state);
+                    return 1;
+                }
+            }
+
+            // Internal cycle key (default Q): works across control / command /
+            // region-select modes while control mode is active.
+            let internal_combo = bound_combo(Action::ToggleModeInternal);
+            if let Some(combo) = internal_combo {
+                if active
+                    && logic::combo_matches(combo, kb.vk_code, alt, ctrl, shift)
+                {
+                    let transition = state.set_pressed(kb.vk_code, down);
+                    logic::dispatch_action(
+                        &mut state,
+                        cfg(),
+                        &sink,
+                        Action::ToggleModeInternal,
+                        down,
+                        transition,
+                    );
+                    drop(state);
+                    return 1;
+                }
+            }
+
             if state.region_select() {
                 let transition = state.set_pressed(kb.vk_code, down);
+                let region_combo = bound_combo(Action::RegionSelect);
+                let same_toggle = region_combo
+                    .map(|c| logic::combo_matches(c, kb.vk_code, alt, ctrl, shift))
+                    .unwrap_or(false);
                 if down && transition {
                     if (0x31..=0x39).contains(&kb.vk_code) {
                         ui::select_cell(kb.vk_code - 0x30);
                         ui::hide_region_overlay();
                         state.exit_region_select();
+                        state.clear_pressed();
+                        ui::update_tray_state(state.active(), state.command_mode(), state.region_select());
                         if let Ok(mut swallow) = SWALLOW.lock() {
                             if let Some(flag) = swallow.get_mut(kb.vk_code as usize) {
                                 *flag = true;
                             }
                         }
-                    } else if kb.vk_code == 0x1B {
+                    } else if kb.vk_code == 0x1B || same_toggle {
                         ui::hide_region_overlay();
                         state.exit_region_select();
+                        state.clear_pressed();
+                        ui::update_tray_state(state.active(), state.command_mode(), state.region_select());
+                        keymouse_rust::outln!("[KeyMouse] region select cancelled");
+                        logger::info("region select cancelled");
                         if let Ok(mut swallow) = SWALLOW.lock() {
                             if let Some(flag) = swallow.get_mut(kb.vk_code as usize) {
                                 *flag = true;
@@ -105,16 +178,24 @@ extern "system" fn hook_proc(code: i32, w_param: WPARAM, l_param: LPARAM) -> LRE
 
             if state.command_mode() {
                 let transition = state.set_pressed(kb.vk_code, down);
+                let command_combo = bound_combo(Action::CommandMode);
+                let same_toggle = command_combo
+                    .map(|c| logic::combo_matches(c, kb.vk_code, alt, ctrl, shift))
+                    .unwrap_or(false);
                 if down {
                     if transition {
-                        if kb.vk_code == 0x1B {
+                        if kb.vk_code == 0x1B || same_toggle {
                             state.exit_command_mode();
+                            state.clear_pressed();
+                            ui::update_tray_state(state.active(), state.command_mode(), state.region_select());
                             keymouse_rust::outln!("[KeyMouse] command mode cancelled");
                             logger::info("command mode cancelled");
                         } else if let Some(action) = cfg().macros.get(&kb.vk_code).cloned() {
                             let MacroAction::SendKeys { mods, vk } = action;
                             send_keys(mods, vk);
                             state.exit_command_mode();
+                            state.clear_pressed();
+                            ui::update_tray_state(state.active(), state.command_mode(), state.region_select());
                             keymouse_rust::outln!("[KeyMouse] macro executed, returning to control mode");
                             logger::info(&format!(
                                 "macro executed: key=0x{:02x} -> mods={} vk=0x{:02x}; returned to control mode",
@@ -128,7 +209,6 @@ extern "system" fn hook_proc(code: i32, w_param: WPARAM, l_param: LPARAM) -> LRE
                             ));
                         }
                     }
-                    mark_swallow(kb.vk_code);
                 }
                 drop(state);
                 return 1;
@@ -176,13 +256,14 @@ fn movement_worker() {
     loop {
         thread::sleep(Duration::from_millis(cfg().delay_ms));
 
-        let (active, u, d, l, r, su, sd) = {
+        let (active, modal, u, d, l, r, su, sd) = {
             let state = match STATE.lock() {
                 Ok(s) => s,
                 Err(_) => continue,
             };
             (
                 state.active(),
+                state.command_mode() || state.region_select(),
                 state.is_pressed(up),
                 state.is_pressed(down),
                 state.is_pressed(left),
@@ -191,7 +272,7 @@ fn movement_worker() {
                 state.is_pressed(scroll_down),
             )
         };
-        if !active {
+        if !active || modal {
             scroll.stop();
             if !config_gui::is_open() && last_trim.elapsed() >= Duration::from_secs(30) {
                 keymouse_rust::win32::trim_working_set();

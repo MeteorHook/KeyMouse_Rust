@@ -1,6 +1,6 @@
 [package]
 name = "keymouse_rust"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2021"
 description = "KeyMouse Rust rewrite: global keyboard hook, mouse control, macros and tray GUI"
 

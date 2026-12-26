@@ -6,7 +6,7 @@ use std::mem;
 use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 const WM_APP_TRAY: u32 = 0x8000 + 1;
@@ -43,7 +43,7 @@ static GRID_RECT: Mutex<Rect> = Mutex::new(Rect::new(0, 0, 0, 0));
 static REGION_ACTIVE: AtomicBool = AtomicBool::new(false);
 static CONFIG_PATH: OnceLock<PathBuf> = OnceLock::new();
 static TRAY_HWND: AtomicIsize = AtomicIsize::new(0);
-static TRAY_ACTIVE: AtomicBool = AtomicBool::new(false);
+static TRAY_STATE: AtomicU8 = AtomicU8::new(0);
 static TRAY_ICONS: OnceLock<(isize, isize)> = OnceLock::new();
 static APP_ICON: OnceLock<isize> = OnceLock::new();
 
@@ -465,12 +465,30 @@ fn tray_icons() -> (isize, isize) {
     })
 }
 
+const TRAY_ACTIVE_BIT: u8 = 0x01;
+const TRAY_COMMAND_BIT: u8 = 0x02;
+const TRAY_REGION_BIT: u8 = 0x04;
+
 pub fn update_tray_mode(active: bool) {
+    update_tray_state(active, false, false);
+}
+
+pub fn update_tray_state(active: bool, command_mode: bool, region_select: bool) {
     let hwnd = TRAY_HWND.load(Ordering::SeqCst);
     if hwnd == 0 {
         return;
     }
-    if TRAY_ACTIVE.swap(active, Ordering::SeqCst) == active {
+    let mut state = 0u8;
+    if active {
+        state |= TRAY_ACTIVE_BIT;
+    }
+    if command_mode {
+        state |= TRAY_COMMAND_BIT;
+    }
+    if region_select {
+        state |= TRAY_REGION_BIT;
+    }
+    if TRAY_STATE.swap(state, Ordering::SeqCst) == state {
         return;
     }
     let icons = tray_icons();
@@ -479,14 +497,16 @@ pub fn update_tray_mode(active: bool) {
     data.u_id = 1;
     data.u_flags = NIF_ICON | NIF_TIP;
     data.h_icon = if active { icons.1 } else { icons.0 };
-    fill_wide(
-        &mut data.sz_tip,
-        if active {
-            "KeyMouse - MOUSE_CONTROL 模式"
-        } else {
-            "KeyMouse - NORMAL 模式"
-        },
-    );
+    let tip = if region_select {
+        "KeyMouse - 区域选择模式"
+    } else if command_mode {
+        "KeyMouse - 命令模式 (Esc 退出)"
+    } else if active {
+        "KeyMouse - MOUSE_CONTROL 模式"
+    } else {
+        "KeyMouse - NORMAL 模式"
+    };
+    fill_wide(&mut data.sz_tip, tip);
     unsafe {
         Shell_NotifyIconW(NIM_MODIFY, &mut data);
     }
@@ -522,7 +542,7 @@ fn add_tray_icon(hwnd: isize) {
     data.h_icon = normal_icon;
     fill_wide(&mut data.sz_tip, "KeyMouse - NORMAL 模式");
     TRAY_HWND.store(hwnd, Ordering::SeqCst);
-    TRAY_ACTIVE.store(false, Ordering::SeqCst);
+    TRAY_STATE.store(0, Ordering::SeqCst);
     unsafe {
         Shell_NotifyIconW(NIM_ADD, &mut data);
     }
@@ -533,7 +553,7 @@ fn remove_tray_icon(hwnd: isize) {
     data.hwnd = hwnd;
     data.u_id = 1;
     TRAY_HWND.store(0, Ordering::SeqCst);
-    TRAY_ACTIVE.store(false, Ordering::SeqCst);
+    TRAY_STATE.store(0, Ordering::SeqCst);
     unsafe {
         Shell_NotifyIconW(NIM_DELETE, &mut data);
     }
