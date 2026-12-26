@@ -6,22 +6,28 @@ use std::mem;
 use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 const WM_APP_TRAY: u32 = 0x8000 + 1;
+const WM_APP_TOAST: u32 = 0x8000 + 2;
 const WM_PAINT: u32 = 0x000F;
 const WM_DESTROY: u32 = 0x0002;
+const WM_TIMER: u32 = 0x0113;
+const WM_ERASEBKGND: u32 = 0x0014;
 
 const WS_POPUP: u32 = 0x80000000;
 const WS_EX_LAYERED: u32 = 0x00080000;
 const WS_EX_TRANSPARENT: u32 = 0x00000020;
 const WS_EX_TOOLWINDOW: u32 = 0x00000080;
 const WS_EX_TOPMOST: u32 = 0x00000008;
+const WS_EX_NOACTIVATE: u32 = 0x08000000;
 const LWA_ALPHA: u32 = 0x00000002;
+const ULW_ALPHA: u32 = 0x00000002;
 const SW_HIDE: i32 = 0;
 const SW_SHOW: i32 = 5;
 const MONITOR_DEFAULTTONEAREST: u32 = 2;
+const MONITOR_DEFAULTTOPRIMARY: u32 = 1;
 
 const NIM_ADD: u32 = 0;
 const NIM_MODIFY: u32 = 1;
@@ -44,8 +50,15 @@ static REGION_ACTIVE: AtomicBool = AtomicBool::new(false);
 static CONFIG_PATH: OnceLock<PathBuf> = OnceLock::new();
 static TRAY_HWND: AtomicIsize = AtomicIsize::new(0);
 static TRAY_STATE: AtomicU8 = AtomicU8::new(0);
-static TRAY_ICONS: OnceLock<(isize, isize)> = OnceLock::new();
+static TRAY_ICONS: OnceLock<(isize, isize, isize, isize)> = OnceLock::new();
 static APP_ICON: OnceLock<isize> = OnceLock::new();
+static TOAST_HWND: AtomicIsize = AtomicIsize::new(0);
+/// hook 线程产生 (序号, 文本, 颜色) 快照，UI 线程按序号消费，避免两线程交错导致内容丢失
+static TOAST_PENDING: Mutex<Option<(u64, String, u32)>> = Mutex::new(None);
+static TOAST_SEQ: AtomicU64 = AtomicU64::new(0);
+static TOAST_DRAWN_SEQ: AtomicU64 = AtomicU64::new(0);
+static TOAST_SIZE: Mutex<(i32, i32)> = Mutex::new((0, 0));
+static TOAST_POS: Mutex<(i32, i32)> = Mutex::new((0, 0));
 
 pub static TOGGLE_MODE: OnceLock<fn()> = OnceLock::new();
 pub static DISABLE_MODE: OnceLock<fn()> = OnceLock::new();
@@ -59,6 +72,13 @@ type WndProc = extern "system" fn(isize, u32, usize, isize) -> isize;
 struct Point {
     x: i32,
     y: i32,
+}
+
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+struct Size {
+    cx: i32,
+    cy: i32,
 }
 
 #[repr(C)]
@@ -157,6 +177,54 @@ struct IconInfo {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
+struct BitmapInfoHeader {
+    bi_size: u32,
+    bi_width: i32,
+    bi_height: i32,
+    bi_planes: u16,
+    bi_bit_count: u16,
+    bi_compression: u32,
+    bi_size_image: u32,
+    bi_x_pels_per_meter: i32,
+    bi_y_pels_per_meter: i32,
+    bi_clr_used: u32,
+    bi_clr_important: u32,
+}
+
+impl Default for BitmapInfoHeader {
+    fn default() -> Self {
+        Self {
+            bi_size: 0,
+            bi_width: 0,
+            bi_height: 0,
+            bi_planes: 1,
+            bi_bit_count: 32,
+            bi_compression: 0, // BI_RGB
+            bi_size_image: 0,
+            bi_x_pels_per_meter: 0,
+            bi_y_pels_per_meter: 0,
+            bi_clr_used: 0,
+            bi_clr_important: 0,
+        }
+    }
+}
+
+#[repr(C)]
+struct BitmapInfo {
+    bmi_header: BitmapInfoHeader,
+    bmi_colors: [u32; 1],
+}
+
+#[repr(C)]
+struct BlendFunction {
+    blend_op: u8,
+    blend_flags: u8,
+    source_constant_alpha: u8,
+    alpha_format: u8,
+}
+
+#[repr(C)]
 struct MonitorInfoExW {
     cb_size: u32,
     rc_monitor: RectWin,
@@ -234,6 +302,26 @@ extern "system" {
     fn ReleaseDC(hwnd: isize, hdc: isize) -> i32;
     fn LoadIconW(instance: isize, name: *const u16) -> isize;
     fn PostQuitMessage(exit_code: i32);
+    fn SetTimer(hwnd: isize, id: usize, ms: u32, proc_: isize) -> usize;
+    fn KillTimer(hwnd: isize, id: usize) -> i32;
+    fn PostMessageW(hwnd: isize, msg: u32, w_param: usize, l_param: isize) -> i32;
+    fn GetDpiForWindow(hwnd: isize) -> u32;
+    fn UpdateLayeredWindow(
+        hwnd: isize,
+        hdc_dst: isize,
+        ppt_dst: *const Point,
+        psize: *const Size,
+        hdc_src: isize,
+        ppt_src: *const Point,
+        cr_key: u32,
+        pblend: *const BlendFunction,
+        dw_flags: u32,
+    ) -> i32;
+    fn ValidateRect(hwnd: isize, rect: *const std::ffi::c_void) -> i32;
+}
+
+extern "system" {
+    fn GetLastError() -> u32;
 }
 
 #[link(name = "gdi32")]
@@ -266,6 +354,34 @@ extern "system" {
     fn DeleteObject(hgdiobj: isize) -> i32;
     fn MoveToEx(hdc: isize, x: i32, y: i32, lp_point: *mut std::ffi::c_void) -> i32;
     fn LineTo(hdc: isize, x: i32, y: i32) -> i32;
+    fn CreateFontW(
+        height: i32,
+        width: i32,
+        escapement: i32,
+        orientation: i32,
+        weight: i32,
+        italic: u32,
+        underline: u32,
+        strike_out: u32,
+        charset: u32,
+        out_precision: u32,
+        clip_precision: u32,
+        quality: u32,
+        pitch_and_family: u32,
+        face_name: *const u16,
+    ) -> isize;
+    fn GetTextExtentPoint32W(hdc: isize, text: *const u16, len: i32, size: *mut Size) -> i32;
+    fn TextOutW(hdc: isize, x: i32, y: i32, text: *const u16, len: i32) -> i32;
+    fn SetTextColor(hdc: isize, color: u32) -> u32;
+    fn SetBkMode(hdc: isize, mode: i32) -> i32;
+    fn CreateDIBSection(
+        hdc: isize,
+        pbmi: *const BitmapInfo,
+        usage: u32,
+        ppv_bits: *mut *mut u8,
+        h_section: isize,
+        offset: u32,
+    ) -> isize;
 }
 
 #[link(name = "shell32")]
@@ -288,7 +404,7 @@ fn wide(value: &str) -> Vec<u16> {
         .collect()
 }
 
-fn rgb(r: u8, g: u8, b: u8) -> u32 {
+const fn rgb(r: u8, g: u8, b: u8) -> u32 {
     ((b as u32) << 16) | ((g as u32) << 8) | r as u32
 }
 
@@ -373,7 +489,7 @@ fn inside_rounded(x: i32, y: i32) -> bool {
     dx * dx + dy * dy <= radius * radius
 }
 
-fn make_tray_icon(active: bool) -> isize {
+fn make_tray_icon(mode: u8) -> isize {
     unsafe {
         let screen = GetDC(0);
         if screen == 0 {
@@ -393,21 +509,8 @@ fn make_tray_icon(active: bool) -> isize {
         DeleteObject(bg_brush);
         DeleteObject(bg_pen);
 
-        if active {
-            let pen = CreatePen(0, 1, rgb(0, 90, 12));
-            let brush = CreateSolidBrush(rgb(0, 235, 35));
-            let prev_pen = SelectObject(color_dc, pen);
-            let prev_brush = SelectObject(color_dc, brush);
-            Rectangle(color_dc, 8, 8, 24, 24);
-            let inner_brush = CreateSolidBrush(rgb(90, 255, 110));
-            SelectObject(color_dc, inner_brush);
-            Rectangle(color_dc, 11, 11, 21, 21);
-            SelectObject(color_dc, prev_brush);
-            SelectObject(color_dc, prev_pen);
-            DeleteObject(inner_brush);
-            DeleteObject(brush);
-            DeleteObject(pen);
-        } else {
+        if mode == 0 {
+            // 普通模式：灰色圆点
             let pen = CreatePen(0, 1, rgb(82, 88, 94));
             let brush = CreateSolidBrush(rgb(132, 138, 144));
             let prev_pen = SelectObject(color_dc, pen);
@@ -416,6 +519,27 @@ fn make_tray_icon(active: bool) -> isize {
             let inner_brush = CreateSolidBrush(rgb(174, 179, 184));
             SelectObject(color_dc, inner_brush);
             Ellipse(color_dc, 12, 12, 20, 20);
+            SelectObject(color_dc, prev_brush);
+            SelectObject(color_dc, prev_pen);
+            DeleteObject(inner_brush);
+            DeleteObject(brush);
+            DeleteObject(pen);
+        } else {
+            // 激活模式：方块，颜色随模式变化
+            // 1=控制模式黄 / 2=命令模式绿 / 3=区域选择模式蓝
+            let (pen_c, fill_c, inner_c) = match mode {
+                1 => (rgb(110, 85, 0), rgb(245, 200, 40), rgb(255, 235, 110)),
+                2 => (rgb(0, 90, 12), rgb(0, 235, 35), rgb(90, 255, 110)),
+                _ => (rgb(0, 50, 90), rgb(40, 160, 235), rgb(120, 205, 255)),
+            };
+            let pen = CreatePen(0, 1, pen_c);
+            let brush = CreateSolidBrush(fill_c);
+            let prev_pen = SelectObject(color_dc, pen);
+            let prev_brush = SelectObject(color_dc, brush);
+            Rectangle(color_dc, 8, 8, 24, 24);
+            let inner_brush = CreateSolidBrush(inner_c);
+            SelectObject(color_dc, inner_brush);
+            Rectangle(color_dc, 11, 11, 21, 21);
             SelectObject(color_dc, prev_brush);
             SelectObject(color_dc, prev_pen);
             DeleteObject(inner_brush);
@@ -453,15 +577,16 @@ fn make_tray_icon(active: bool) -> isize {
     }
 }
 
-fn tray_icons() -> (isize, isize) {
+fn tray_icons() -> (isize, isize, isize, isize) {
     *TRAY_ICONS.get_or_init(|| {
         let fallback = app_icon();
-        let normal = make_tray_icon(false);
-        let active = make_tray_icon(true);
-        (
-            if normal != 0 { normal } else { fallback },
-            if active != 0 { active } else { fallback },
-        )
+        // 0=普通(灰) 1=控制(黄) 2=命令(绿) 3=区域选择(蓝)
+        let normal = make_tray_icon(0);
+        let control = make_tray_icon(1);
+        let command = make_tray_icon(2);
+        let region = make_tray_icon(3);
+        let pick = |icon: isize| if icon != 0 { icon } else { fallback };
+        (pick(normal), pick(control), pick(command), pick(region))
     })
 }
 
@@ -496,7 +621,15 @@ pub fn update_tray_state(active: bool, command_mode: bool, region_select: bool) 
     data.hwnd = hwnd;
     data.u_id = 1;
     data.u_flags = NIF_ICON | NIF_TIP;
-    data.h_icon = if active { icons.1 } else { icons.0 };
+    data.h_icon = if region_select {
+        icons.3
+    } else if command_mode {
+        icons.2
+    } else if active {
+        icons.1
+    } else {
+        icons.0
+    };
     let tip = if region_select {
         "KeyMouse - 区域选择模式"
     } else if command_mode {
@@ -509,6 +642,19 @@ pub fn update_tray_state(active: bool, command_mode: bool, region_select: bool) 
     fill_wide(&mut data.sz_tip, tip);
     unsafe {
         Shell_NotifyIconW(NIM_MODIFY, &mut data);
+    }
+    // 模式实际变化时，屏幕左上角高亮显示当前模式 1 秒
+    let toast = TOAST_HWND.load(Ordering::SeqCst);
+    if toast != 0 {
+        let seq = TOAST_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
+        *TOAST_PENDING.lock().unwrap() = Some((
+            seq,
+            toast_label(active, command_mode, region_select).to_string(),
+            toast_color(active, command_mode, region_select),
+        ));
+        unsafe {
+            PostMessageW(toast, WM_APP_TOAST, seq as usize, 0);
+        }
     }
 }
 
@@ -533,7 +679,7 @@ pub fn show_startup_notification() {
 }
 
 fn add_tray_icon(hwnd: isize) {
-    let (normal_icon, _) = tray_icons();
+    let (normal_icon, _, _, _) = tray_icons();
     let mut data = NotifyIconDataW::default();
     data.hwnd = hwnd;
     data.u_id = 1;
@@ -711,6 +857,302 @@ extern "system" fn wnd_proc(hwnd: isize, msg: u32, w_param: usize, l_param: isiz
     }
 }
 
+// ---------- 模式切换提示（屏幕左上角高亮文字，显示 1 秒） ----------
+
+extern "system" fn toast_proc(hwnd: isize, msg: u32, w_param: usize, l_param: isize) -> isize {
+    match msg {
+        WM_APP_TOAST => {
+            show_toast(hwnd);
+            0
+        }
+        WM_ERASEBKGND => 1,
+        WM_PAINT => {
+            // 内容完全由 UpdateLayeredWindow 管理，系统重绘请求只需验证即可
+            unsafe {
+                ValidateRect(hwnd, ptr::null());
+            }
+            0
+        }
+        WM_TIMER => {
+            if w_param == 1 {
+                unsafe {
+                    KillTimer(hwnd, 1);
+                    ShowWindow(hwnd, SW_HIDE);
+                }
+            }
+            0
+        }
+        _ => unsafe { DefWindowProcW(hwnd, msg, w_param, l_param) },
+    }
+}
+
+fn toast_dpi(hwnd: isize) -> i32 {
+    unsafe { GetDpiForWindow(hwnd) as i32 }.max(96)
+}
+
+fn show_toast(hwnd: isize) {
+    // 取出本次切换的完整快照（文本+颜色绑定序号），按序号去重，避免快速切换时内容串档
+    let (seq, text, accent) = match TOAST_PENDING.lock().unwrap().take() {
+        Some(pending) => pending,
+        None => return,
+    };
+    if seq <= TOAST_DRAWN_SEQ.load(Ordering::SeqCst) {
+        return;
+    }
+    TOAST_DRAWN_SEQ.store(seq, Ordering::SeqCst);
+    if text.is_empty() {
+        return;
+    }
+    unsafe {
+        let dpi = toast_dpi(hwnd);
+        let font = CreateFontW(
+            -(34 * dpi / 96),
+            0,
+            0,
+            0,
+            700,
+            0,
+            0,
+            0,
+            1, // DEFAULT_CHARSET
+            0,
+            0,
+            5, // CLEARTYPE_QUALITY
+            0,
+            wide("Microsoft YaHei UI").as_ptr(),
+        );
+        let hdc = GetDC(hwnd);
+        let old = SelectObject(hdc, font);
+        // 固定画布：按所有标签的最大宽度取尺寸，窗口大小恒定不变，
+        // 避免宽/窄 toast 交替时的任何尺寸变化相关残影
+        let labels = ["区域选择模式", "命令模式", "控制模式", "普通模式"];
+        let mut max_cx = 0;
+        let mut max_cy = 0;
+        for label in labels {
+            let wt = wide(label);
+            let mut size = Size::default();
+            GetTextExtentPoint32W(hdc, wt.as_ptr(), label.chars().count() as i32, &mut size);
+            if size.cx > max_cx {
+                max_cx = size.cx;
+            }
+            if size.cy > max_cy {
+                max_cy = size.cy;
+            }
+        }
+        SelectObject(hdc, old);
+        ReleaseDC(hwnd, hdc);
+        DeleteObject(font);
+
+        let pad_x = 26 * dpi / 96;
+        let pad_y = 14 * dpi / 96;
+        let w = max_cx + pad_x * 2;
+        let h = max_cy + pad_y * 2;
+        *TOAST_SIZE.lock().unwrap() = (w, h);
+
+        // 主显示器左上角
+        let monitor = MonitorFromPoint(
+            Point {
+                x: 0,
+                y: 0,
+            },
+            MONITOR_DEFAULTTOPRIMARY,
+        );
+        let mut info = MonitorInfoExW::default();
+        if GetMonitorInfoW(monitor, &mut info) == 0 {
+            return;
+        }
+        let r = info.rc_monitor;
+        let pos_x = r.left + 24 * dpi / 96;
+        let pos_y = r.top + 24 * dpi / 96;
+        *TOAST_POS.lock().unwrap() = (pos_x, pos_y);
+        ShowWindow(hwnd, SW_SHOW);
+        draw_toast(hwnd, &text, accent);
+        KillTimer(hwnd, 1);
+        SetTimer(hwnd, 1, 1000, 0);
+    }
+}
+
+/// Toast 常量 alpha（预乘进每个像素）
+const TOAST_ALPHA: u32 = 235;
+
+fn draw_toast(hwnd: isize, text: &str, accent: u32) {
+    let (w, h) = *TOAST_SIZE.lock().unwrap();
+    if w <= 0 || h <= 0 || text.is_empty() {
+        return;
+    }
+    let (pos_x, pos_y) = *TOAST_POS.lock().unwrap();
+    unsafe {
+        let dpi = toast_dpi(hwnd);
+        let screen = GetDC(0);
+        if screen == 0 {
+            return;
+        }
+        let mem_dc = CreateCompatibleDC(screen);
+        let mut bits: *mut u8 = ptr::null_mut();
+        let bi = BitmapInfo {
+            bmi_header: BitmapInfoHeader {
+                bi_size: mem::size_of::<BitmapInfoHeader>() as u32,
+                bi_width: w,
+                bi_height: -h, // 自上而下
+                ..Default::default()
+            },
+            bmi_colors: [0; 1],
+        };
+        let dib = CreateDIBSection(mem_dc, &bi, 1, &mut bits, 0, 0); // 1 = DIB_RGB_COLORS
+        if dib == 0 || bits.is_null() {
+            DeleteDC(mem_dc);
+            ReleaseDC(0, screen);
+            return;
+        }
+        let old_bmp = SelectObject(mem_dc, dib);
+
+        // 圆角底 + 描边（整面绘制，边界即窗口边界）
+        let corner = 7 * dpi / 96;
+        let bg = CreateSolidBrush(rgb(24, 28, 36));
+        let pen = CreatePen(0, 2, accent);
+        let old_brush = SelectObject(mem_dc, bg);
+        let old_pen = SelectObject(mem_dc, pen);
+        RoundRect(mem_dc, 0, 0, w, h, corner * 2, corner * 2);
+        SelectObject(mem_dc, old_brush);
+        SelectObject(mem_dc, old_pen);
+        DeleteObject(bg);
+        DeleteObject(pen);
+
+        SetBkMode(mem_dc, 1); // TRANSPARENT
+        SetTextColor(mem_dc, accent);
+        let font = CreateFontW(
+            -(34 * dpi / 96),
+            0,
+            0,
+            0,
+            700,
+            0,
+            0,
+            0,
+            1,
+            0,
+            0,
+            5,
+            0,
+            wide("Microsoft YaHei UI").as_ptr(),
+        );
+        let old_font = SelectObject(mem_dc, font);
+        let wide_text = wide(text);
+        let len = text.chars().count() as i32;
+        let mut size = Size::default();
+        GetTextExtentPoint32W(mem_dc, wide_text.as_ptr(), len, &mut size);
+        TextOutW(
+            mem_dc,
+            (w - size.cx) / 2,
+            (h - size.cy) / 2,
+            wide_text.as_ptr(),
+            len,
+        );
+        SelectObject(mem_dc, old_font);
+        DeleteObject(font);
+
+        // 逐像素 alpha：圆角内 = 常量 alpha 预乘，圆角外 = 全透明。
+        // 整个 surface 每次都完整重写，杜绝分层窗口残留上一帧的残影。
+        let stride = (w as usize) * 4;
+        let radius_sq = corner * corner;
+        for y in 0..h {
+            for x in 0..w {
+                let p = bits.add(y as usize * stride + x as usize * 4);
+                let cx = if x < corner {
+                    corner
+                } else if x >= w - corner {
+                    w - corner - 1
+                } else {
+                    x
+                };
+                let cy = if y < corner {
+                    corner
+                } else if y >= h - corner {
+                    h - corner - 1
+                } else {
+                    y
+                };
+                let dx = x - cx;
+                let dy = y - cy;
+                if dx * dx + dy * dy <= radius_sq {
+                    *p = ((*p as u32) * TOAST_ALPHA / 255) as u8;
+                    *p.add(1) = ((*p.add(1) as u32) * TOAST_ALPHA / 255) as u8;
+                    *p.add(2) = ((*p.add(2) as u32) * TOAST_ALPHA / 255) as u8;
+                    *p.add(3) = TOAST_ALPHA as u8;
+                } else {
+                    ptr::write_bytes(p, 0, 4);
+                }
+            }
+        }
+
+        let blend = BlendFunction {
+            blend_op: 0,              // AC_SRC_OVER
+            blend_flags: 0,
+            source_constant_alpha: 255,
+            alpha_format: 1,          // AC_SRC_ALPHA（逐像素 alpha，预乘）
+        };
+        let pt_src = Point {
+            x: 0,
+            y: 0,
+        };
+        let pt_dst = Point {
+            x: pos_x,
+            y: pos_y,
+        };
+        let win_size = Size {
+            cx: w,
+            cy: h,
+        };
+        if UpdateLayeredWindow(
+            hwnd,
+            screen,
+            &pt_dst,
+            &win_size,
+            mem_dc,
+            &pt_src,
+            0,
+            &blend,
+            ULW_ALPHA,
+        ) == 0
+        {
+            crate::logger::info(&format!(
+                "toast UpdateLayeredWindow failed, err={}",
+                GetLastError()
+            ));
+        }
+
+        SelectObject(mem_dc, old_bmp);
+        DeleteObject(dib);
+        DeleteDC(mem_dc);
+        ReleaseDC(0, screen);
+    }
+}
+
+fn toast_label(active: bool, command_mode: bool, region_select: bool) -> &'static str {
+    if region_select {
+        "区域选择模式"
+    } else if command_mode {
+        "命令模式"
+    } else if active {
+        "控制模式"
+    } else {
+        "普通模式"
+    }
+}
+
+/// 模式提示框与托盘图标同步的强调色：控制=黄 命令=绿 区域选择=蓝 普通=银灰
+fn toast_color(active: bool, command_mode: bool, region_select: bool) -> u32 {
+    if region_select {
+        rgb(90, 200, 255)
+    } else if command_mode {
+        rgb(90, 230, 110)
+    } else if active {
+        rgb(255, 210, 60)
+    } else {
+        rgb(190, 196, 204)
+    }
+}
+
 pub fn set_config_path(path: PathBuf) {
     let _ = CONFIG_PATH.set(path);
 }
@@ -755,6 +1197,43 @@ pub fn init(h_instance: isize) -> Result<isize, String> {
         let _ = OVERLAY_HWND.set(hwnd);
         SetLayeredWindowAttributes(hwnd, 0, 110, LWA_ALPHA);
         add_tray_icon(hwnd);
+
+        // 模式切换提示窗口（隐藏，切换模式时显示 1 秒）
+        let toast_class = wide("KeyMouseRustModeToast");
+        let toast_wc = WndClassExW {
+            cb_size: mem::size_of::<WndClassExW>() as u32,
+            style: 0,
+            lpfn_wnd_proc: Some(toast_proc),
+            cb_cls_extra: 0,
+            cb_wnd_extra: 0,
+            h_instance,
+            h_icon: 0,
+            h_cursor: 0,
+            hbr_background: 0,
+            lpsz_menu_name: ptr::null(),
+            lpsz_class_name: toast_class.as_ptr(),
+            h_icon_sm: 0,
+        };
+        RegisterClassExW(&toast_wc);
+        let toast = CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
+            toast_class.as_ptr(),
+            wide("KeyMouseRustModeToast").as_ptr(),
+            WS_POPUP,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            h_instance,
+            ptr::null(),
+        );
+        if toast != 0 {
+            // 注意：toast 用 UpdateLayeredWindow 逐像素 alpha（alpha 235 预乘进位图），
+            // 不能再调用 SetLayeredWindowAttributes，二者互斥。
+            TOAST_HWND.store(toast, Ordering::SeqCst);
+        }
         Ok(hwnd)
     }
 }
