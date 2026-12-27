@@ -382,6 +382,7 @@ extern "system" {
     fn TextOutW(hdc: isize, x: i32, y: i32, text: *const u16, len: i32) -> i32;
     fn SetTextColor(hdc: isize, color: u32) -> u32;
     fn SetBkMode(hdc: isize, mode: i32) -> i32;
+    fn GetStockObject(index: i32) -> isize;
     fn CreateDIBSection(
         hdc: isize,
         pbmi: *const BitmapInfo,
@@ -713,6 +714,11 @@ fn remove_tray_icon(hwnd: isize) {
     }
 }
 
+/// 网格线条与数字徽标的常量 alpha（预乘进每个像素）
+const GRID_LINE_ALPHA: u32 = 150;
+const GRID_BADGE_ALPHA: u32 = 230;
+const NULL_BRUSH: i32 = 5; // GetStockObject 空画刷：圆环只描边不填充
+
 fn draw_grid(hwnd: isize) {
     let rect = *GRID_RECT.lock().unwrap();
     let width = rect.right - rect.left;
@@ -722,23 +728,191 @@ fn draw_grid(hwnd: isize) {
     }
 
     unsafe {
-        let mut paint = PaintStruct::default();
-        let hdc = BeginPaint(hwnd, &mut paint);
-        let pen = CreatePen(0, 4, rgb(90, 200, 255));
-        let old = SelectObject(hdc, pen);
-        for i in 1..3 {
-            // The overlay window is positioned at the monitor origin, so paint in
-            // client coordinates (0..width, 0..height), not screen coordinates.
-            let x = i * width / 3;
-            MoveToEx(hdc, x, 0, ptr::null_mut());
-            LineTo(hdc, x, height);
-            let y = i * height / 3;
-            MoveToEx(hdc, 0, y, ptr::null_mut());
-            LineTo(hdc, width, y);
+        let screen = GetDC(0);
+        if screen == 0 {
+            return;
         }
-        SelectObject(hdc, old);
+        let mem_dc = CreateCompatibleDC(screen);
+        let mut bits: *mut u8 = ptr::null_mut();
+        let bi = BitmapInfo {
+            bmi_header: BitmapInfoHeader {
+                bi_size: mem::size_of::<BitmapInfoHeader>() as u32,
+                bi_width: width,
+                bi_height: -height, // 自上而下
+                ..Default::default()
+            },
+            bmi_colors: [0; 1],
+        };
+        let dib = CreateDIBSection(mem_dc, &bi, 1, &mut bits, 0, 0); // 1 = DIB_RGB_COLORS
+        if dib == 0 || bits.is_null() {
+            DeleteDC(mem_dc);
+            ReleaseDC(0, screen);
+            return;
+        }
+        let old_bmp = SelectObject(mem_dc, dib);
+        // DIB 初始为全 0（全透明），GDI 只写内容像素
+
+        let accent = rgb(90, 200, 255);
+        let digit_r = ((width.min(height) / 3 / 4) as f64).round() as i32;
+        let digit_r = digit_r.clamp(24, 72);
+
+        // 九宫格分区线
+        let pen = CreatePen(0, 4, accent);
+        let old_pen = SelectObject(mem_dc, pen);
+        for i in 1..3 {
+            let x = i * width / 3;
+            MoveToEx(mem_dc, x, 0, ptr::null_mut());
+            LineTo(mem_dc, x, height);
+            let y = i * height / 3;
+            MoveToEx(mem_dc, 0, y, ptr::null_mut());
+            LineTo(mem_dc, width, y);
+        }
+        SelectObject(mem_dc, old_pen);
         DeleteObject(pen);
-        EndPaint(hwnd, &paint);
+
+        // 空心圆形数字徽标：主题蓝描边圆环（不填充）+ 同色数字（按文本尺寸精确居中）
+        let badge_pen = CreatePen(0, 2, accent);
+        let null_brush = GetStockObject(NULL_BRUSH);
+        let old_bpen = SelectObject(mem_dc, badge_pen);
+        let old_bbrush = SelectObject(mem_dc, null_brush);
+        let font = CreateFontW(
+            -(digit_r * 9 / 8),
+            0,
+            0,
+            0,
+            700,
+            0,
+            0,
+            0,
+            1, // DEFAULT_CHARSET
+            0,
+            0,
+            4, // ANTIALIASED_QUALITY（透明底上用灰度抗锯齿，避免 ClearType 彩边）
+            0,
+            wide("Microsoft YaHei UI").as_ptr(),
+        );
+        let old_font = SelectObject(mem_dc, font);
+        SetBkMode(mem_dc, 1); // TRANSPARENT
+        SetTextColor(mem_dc, accent);
+        let mut centers: Vec<(i32, i32)> = Vec::new();
+        for digit in 1..=9u32 {
+            let (sx, sy) = crate::logic::grid_cell_center(rect, digit);
+            let (cx, cy) = (sx - rect.left, sy - rect.top);
+            centers.push((cx, cy));
+            Ellipse(
+                mem_dc,
+                cx - digit_r,
+                cy - digit_r,
+                cx + digit_r,
+                cy + digit_r,
+            );
+            let label = wide(&digit.to_string());
+            let mut size = Size::default();
+            GetTextExtentPoint32W(mem_dc, label.as_ptr(), 1, &mut size);
+            TextOutW(
+                mem_dc,
+                cx - size.cx / 2,
+                cy - size.cy / 2,
+                label.as_ptr(),
+                1,
+            );
+        }
+        SelectObject(mem_dc, old_bpen);
+        SelectObject(mem_dc, old_bbrush);
+        SelectObject(mem_dc, old_font);
+        DeleteObject(badge_pen);
+        DeleteObject(font);
+
+        // 逐像素 alpha：圆环描边 > 圆内数字笔画（按像素是否被 GDI 写过）> 分区线 > 全透明。
+        // 整个 surface 每次都完整重写，杜绝分层窗口残留上一帧的残影。
+        let stride = (width as usize) * 4;
+        let half = 3; // 线条半宽容差（pen 宽 4）
+        let line_sq = half * half;
+        let outer_sq = (digit_r + 2) * (digit_r + 2);
+        let inner_sq = (digit_r - 2) * (digit_r - 2);
+        for y in 0..height {
+            for x in 0..width {
+                let p = bits.add(y as usize * stride + x as usize * 4);
+                let mut alpha = 0u32;
+                let mut in_disk = false;
+                for &(cx, cy) in &centers {
+                    let dx = x - cx;
+                    let dy = y - cy;
+                    let dist_sq = dx * dx + dy * dy;
+                    if dist_sq <= outer_sq {
+                        in_disk = true;
+                        // 圆环（描边笔迹覆盖的范围）不透明，圆内部留给数字笔画
+                        if dist_sq >= inner_sq {
+                            alpha = GRID_BADGE_ALPHA;
+                        }
+                        break;
+                    }
+                }
+                if in_disk {
+                    if alpha == 0 {
+                        // 圆内部：GDI 写过的像素即数字笔画（含抗锯齿边缘）
+                        let written =
+                            *p != 0 || *p.add(1) != 0 || *p.add(2) != 0;
+                        alpha = if written { 255 } else { 0 };
+                    }
+                } else {
+                    for i in 1..3 {
+                        let dx = x - i * width / 3;
+                        let dy = y - i * height / 3;
+                        if dx * dx <= line_sq || dy * dy <= line_sq {
+                            alpha = GRID_LINE_ALPHA;
+                            break;
+                        }
+                    }
+                }
+                if alpha > 0 {
+                    *p = ((*p as u32) * alpha / 255) as u8;
+                    *p.add(1) = ((*p.add(1) as u32) * alpha / 255) as u8;
+                    *p.add(2) = ((*p.add(2) as u32) * alpha / 255) as u8;
+                    *p.add(3) = alpha as u8;
+                } else {
+                    ptr::write_bytes(p, 0, 4);
+                }
+            }
+        }
+
+        let blend = BlendFunction {
+            blend_op: 0,             // AC_SRC_OVER
+            blend_flags: 0,
+            source_constant_alpha: 255,
+            alpha_format: 1,         // AC_SRC_ALPHA（逐像素 alpha，预乘）
+        };
+        let pt_src = Point { x: 0, y: 0 };
+        let pt_dst = Point {
+            x: rect.left,
+            y: rect.top,
+        };
+        let win_size = Size {
+            cx: width,
+            cy: height,
+        };
+        let ok = UpdateLayeredWindow(
+            hwnd,
+            screen,
+            &pt_dst,
+            &win_size,
+            mem_dc,
+            &pt_src,
+            0,
+            &blend,
+            ULW_ALPHA,
+        );
+        if ok == 0 {
+            crate::logger::info(&format!(
+                "region overlay UpdateLayeredWindow failed, err={}",
+                GetLastError()
+            ));
+        }
+
+        SelectObject(mem_dc, old_bmp);
+        DeleteObject(dib);
+        DeleteDC(mem_dc);
+        ReleaseDC(0, screen);
     }
 }
 
@@ -844,6 +1018,11 @@ fn show_tray_menu(hwnd: isize) {
 extern "system" fn wnd_proc(hwnd: isize, msg: u32, w_param: usize, l_param: isize) -> isize {
     match msg {
         WM_PAINT => {
+            // 分层窗口内容由 UpdateLayeredWindow 管理，重绘请求只需验证；
+            // 兜底：激活状态下同步重绘一次覆盖层
+            unsafe {
+                ValidateRect(hwnd, ptr::null());
+            }
             if REGION_ACTIVE.load(Ordering::SeqCst) {
                 draw_grid(hwnd);
             }
@@ -1322,7 +1501,6 @@ pub fn init(h_instance: isize) -> Result<isize, String> {
             return Err("CreateWindowExW failed".to_string());
         }
         let _ = OVERLAY_HWND.set(hwnd);
-        SetLayeredWindowAttributes(hwnd, 0, 110, LWA_ALPHA);
         add_tray_icon(hwnd);
 
         // 模式切换提示窗口（隐藏，切换模式时显示 1 秒）
@@ -1419,7 +1597,8 @@ pub fn show_region_overlay() {
         REGION_ACTIVE.store(true, Ordering::SeqCst);
         MoveWindow(hwnd, r.left, r.top, r.right - r.left, r.bottom - r.top, 1);
         ShowWindow(hwnd, SW_SHOW);
-        UpdateWindow(hwnd);
+        // 分层窗口在未设置内容前 DWM 不派发 WM_PAINT，必须主动绘制
+        draw_grid(hwnd);
     }
 }
 
